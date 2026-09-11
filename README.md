@@ -5,6 +5,7 @@ A publishable skill for turning conversations or existing Obsidian notes into hi
 ## What it does
 
 - Turns a single conversation into a structured entry inside today’s daily note
+- Ends every session recap by sweeping the conversation and reporting, in the reply, what is still waiting on you and what you likely scrolled past
 - Serializes concurrent session entries through a local SQLite WAL queue and shared file lock
 - Reads all entries from the current day and generates a **daily summary**
 - Reads a full week of daily notes and generates a **weekly report** grouped by work item instead of by date
@@ -26,14 +27,14 @@ This skill is useful if you:
 
 | You say | Effect |
 |---|---|
-| `/summary` or `summary` | Summarize the current conversation and append one `####` entry to today’s daily note |
+| `/summary` or `summary` | Summarize the current conversation, append one `####` entry to today’s daily note, and report the session’s open items in the reply |
 | `/summary daily` or `daily` | Read all entries from today and regenerate the daily summary at the end of the file |
 | `/summary weekly` or `weekly` | Read one week of daily notes and generate a standalone weekly report grouped by work item |
 | `weekly brief` | Print a short weekly version suitable for sending to a group chat |
 
 ## A typical day
 
-1. You finish one development session → say **summary** → one `####` entry is appended  
+1. You finish one development session → say **summary** → one `####` entry is appended, and you get back a short list of anything still unanswered  
 2. Later you fix a bug → say **summary** again → a second `####` entry is appended  
 3. At the end of the day → say **daily** → the skill reads the day’s entries and regenerates the daily summary  
 4. On Friday or Monday → say **weekly** or **last week** → the skill reads the week’s daily notes and generates a grouped weekly report
@@ -46,6 +47,7 @@ This skill is useful if you:
 - **Three-layer structure**: raw entries → daily summary → weekly report
 - **Concurrent appends are durable**: `append-entry` commits to SQLite first, then blocks until its entry is flushed to Markdown; an interrupted flush leaves the row pending for the next run
 - **No background service**: queue draining happens inside `append-entry`, with `flush-pending` as a manual recovery command
+- **Long sessions do not swallow open items**: after the entry is written, the skill rechecks the conversation for questions you never answered (the classic case: you reply to 4 of 6 items), assumptions it made on your behalf, steps blocked by permissions, retries that failed before they passed, work dropped when you changed topic mid-turn, and numbers it revised later. Findings are split into *needs your reply* and *just so you see it*, each naming the concrete branch/file/option and where it came up. This is report-only — it never goes into the note unless you ask — and when there is nothing, it says so in one line instead of padding the list
 - **Session entries stay compact**: raw entries use `结果` / `处理` / `要点` / `文档` / `标签` instead of verbose problem-solution transcripts, plus an optional `问题` line when the item fixed something
 - **Nothing is dropped silently**: a supplied `--problem` is persisted (it is the only source for the weekly `核心解决的问题` field), truncated fields always end with `…`, and every daily item keeps its outcome instead of collapsing into a titles-only list
 - **Daily summaries are scannable**: the generated block uses `今日重点` / `关键判断` / `文档与标签` instead of long semicolon-heavy lines

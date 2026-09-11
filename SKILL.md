@@ -1,6 +1,6 @@
 ---
 name: conversation-recap-to-obsidian
-description: Use when summarizing chats or existing Obsidian daily, weekly, or monthly notes into review-ready entries, daily summaries, weekly reports, monthly goal reviews, session recaps, work-item groupings, wikilinks, tags, conclusions, key points, Obsidian Bases indexes, or concise project-grouped briefs. Also use when the user says “总结会话”, “总结上周周报”, “月度 review”, “本月目标”, “可发群版本”, asks to refresh Daily Note/weekly notes, or asks to improve the recap workflow.
+description: Use when summarizing chats or existing Obsidian daily, weekly, or monthly notes into review-ready entries, daily summaries, weekly reports, monthly goal reviews, session recaps, work-item groupings, wikilinks, tags, conclusions, key points, Obsidian Bases indexes, or concise project-grouped briefs. A session recap always ends with a response-only sweep of the conversation for unanswered questions, unconfirmed assumptions, and points the user likely scrolled past. Also use when the user says “总结会话”, “总结上周周报”, “月度 review”, “本月目标”, “可发群版本”, asks to refresh Daily Note/weekly notes, asks 还有什么遗留/漏看的, or asks to improve the recap workflow.
 ---
 
 # Conversation Recap to Obsidian
@@ -17,6 +17,7 @@ The default goal is to help the user answer:
 ## Use this skill for
 
 - writing a structured recap of the current conversation into Obsidian
+- surfacing a long session's unanswered questions, blocked steps, and unconfirmed assumptions back to the user
 - appending a single session entry into a daily note
 - regenerating a daily summary by reading the full daily note first
 - creating a weekly report from multiple daily notes
@@ -35,6 +36,7 @@ Split the work in five layers:
    - append a single session recap into the daily note
    - preserve concrete issue / solution / conclusion / key point details
    - act as the source material for later daily and weekly synthesis
+   - close by sweeping the conversation for open items and reporting them in the reply, not in the note
 
 2. **Daily summary layer = same-day aggregation**
    - read the full daily note
@@ -117,6 +119,54 @@ Create a new item in the daily note as source material for later summaries.
 - `工作项` should point to the source document's lowercase block anchor when one is known. Prefer block links over heading links because description edits should not break the reference.
 - Preserve document hierarchy: session entries belong in the raw entry section of the daily note, and the generated `## 今日总结` block should stay as a higher-level summary section near the end of the note.
 - When appending an entry to a daily note that already contains `## 今日总结`, insert the new entry **before** the generated summary block, then refresh the summary if needed.
+
+### Session sweep: open questions and easy-to-miss points
+
+After a session recap is written and reread, **always end the final reply with a sweep of the session itself**. A long session scrolls past the user; the recap captures what was delivered, and this sweep catches what is still hanging or what went by unread. It is part of Mode 1's deliverable, not an optional extra — run it even when the recap itself went smoothly.
+
+This sweep is **response-only**. Do not write it into the daily note unless the user asks. The daily note records what happened; this tells the user what still needs their eyes.
+
+Skip it only in Modes 2–4: those synthesize notes across sessions and have no single conversation to sweep.
+
+#### What to look for
+
+Walk the session from the first user message forward and collect, by evidence rather than impression:
+
+1. **Questions asked but never answered.** An `AskUserQuestion` option the user did not pick, a list of items where the user replied about only some, an inline question that the next user message skipped past. Multi-part answers are the biggest source of silent drops — when the user answers 4 of 6 items, the other 2 vanish unless named here.
+2. **Things handed back for a decision.** Anywhere the reply said "建议你自己看一眼", "留给你决定", "要不要…" and no decision followed.
+3. **Blocked or refused actions.** A tool denied by permissions, a push rejected for lack of access, an API returning 401/403, a step abandoned after a failure. The user may have missed that it never completed.
+4. **Stated assumptions.** Every "我按 X 理解处理了" / "默认取了 Y" that the user never confirmed. If the assumption was wrong, the work built on it is wrong.
+5. **Retries and failures that ended in success.** A test, deploy, or pipeline that failed and then passed on retry. The user usually sees only the green result — name the failure count and cause.
+6. **Work dropped when the conversation turned.** A mid-turn instruction or a topic change often leaves the previous thread unfinished. Say what was left where.
+7. **Actions taken beyond the explicit ask.** Anything done on your own judgment — a file cleaned up in passing, a config touched, a branch deleted — that the user did not name.
+8. **Numbers and conclusions that were revised mid-session.** If a count, size, or root cause was corrected later, the user may still be holding the first version. Give both and say which stands.
+9. **Outputs not yet durable.** Committed but unpushed, written but undeployed, changed but unverified, created locally with no remote.
+10. **Deferred items with an owner elsewhere.** Anything logged into a backlog, review registry, or badcase table during the session — name it so the user knows where it now lives.
+
+#### Output shape
+
+```markdown
+## 本次会话遗留与容易漏看的点
+
+**需要你回一句才能继续**
+1. **<一句话说清是什么>** — 出现在<大致位置：哪个环节／第几轮>。不处理的后果是<具体后果>。建议：<可执行的下一步>。
+
+**只是提醒看一眼**
+1. **<是什么>** — <为什么容易漏>。<当前状态或我的处理>。
+```
+
+Merge the two groups into one list when there are only a couple of items. When nothing survives the check, say so in one line — `本次会话没有遗留项，问的都答了，做的都落盘了` — and stop. Do not manufacture filler.
+
+#### Discipline
+
+- **Every item must point back to something real in the session.** If you cannot say roughly where it happened, it does not go in the list.
+- **Anything resolved later in the same session is not an open item.** Check the rest of the conversation before listing something from the middle of it.
+- Separate *your* assumption from *the user's* decision. A choice the user made explicitly is closed, even if you disagreed with it.
+- Rank by cost of missing it, not by when it occurred. The thing that silently breaks something goes first.
+- Keep it to the items that matter — usually 2–8. A list of twenty is a second transcript and will not get read.
+- Name the concrete thing: the branch, the file, the option, the number. "有些配置没确认" is not actionable; "`AUTH_PASSWORD` 还是本地那份，没确认要不要改" is.
+- **If this session was compacted**, the earlier part is only visible as a summary. Say that the sweep covers what is still in context, so the user knows to check the pre-compaction record for anything critical.
+- Offer to log any item into a durable backlog, but only write it there when the user asks.
 
 ## Mode 2: Daily summary mode
 
@@ -403,6 +453,7 @@ Use these indexes as browsing/review surfaces inside Obsidian. Do not treat them
 - If source notes are weak, still try to infer stable work modules from headings and structured bullets.
 - Read the target note before summarizing. Other agents and sessions append to the same daily note, so it may already contain entries for today — check for an existing entry covering the same work instead of adding a near-duplicate, and give the entry a title that distinguishes it from similarly-named work already there.
 - When a session spans past midnight, file each work item under the date it actually happened rather than forcing everything into today's note. Creating the earlier date's note is correct and keeps weekly synthesis accurate.
+- Never end a session recap without the session sweep, and never pad the sweep to look thorough. Both failures cost the user the same thing: a list they stop trusting. One line saying there are no open items is a valid result.
 - After every write, reread the saved file and confirm the fields are complete sentences. Field limits truncate, and a truncated line is only marked with a trailing `…`; if a line lost its point, rewrite it shorter rather than leaving the fragment.
 
 ## Success bar
@@ -413,3 +464,5 @@ A good result lets the user quickly review:
 - why it mattered
 - what durable outputs or notes exist
 - which tags or themes recur across the day or week
+
+For a session recap, it also lets the user answer: is anything still waiting on me, and did I miss something while the session scrolled by.
