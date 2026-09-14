@@ -49,7 +49,7 @@ This skill is useful if you:
 - **No background service**: queue draining happens inside `append-entry`, with `flush-pending` as a manual recovery command
 - **Long sessions do not swallow open items**: after the entry is written, the skill rechecks the conversation for questions you never answered (the classic case: you reply to 4 of 6 items), assumptions it made on your behalf, steps blocked by permissions, retries that failed before they passed, work dropped when you changed topic mid-turn, and numbers it revised later. Findings are split into *needs your reply* and *just so you see it*, each naming the concrete branch/file/option and where it came up. This is report-only — it never goes into the note unless you ask — and when there is nothing, it says so in one line instead of padding the list
 - **Session entries stay compact**: raw entries use `结果` / `处理` / `要点` / `文档` / `标签` instead of verbose problem-solution transcripts, plus an optional `问题` line when the item fixed something
-- **Nothing is dropped silently**: a supplied `--problem` is persisted (it is the only source for the weekly `核心解决的问题` field), truncated fields always end with `…`, and every daily item keeps its outcome instead of collapsing into a titles-only list
+- **Nothing is dropped silently**: a supplied `--problem` is persisted (it is the only source for the weekly `核心解决的问题` field), an entry whose fields exceed their budget is **refused before anything is written** rather than clipped, and every daily item keeps its outcome instead of collapsing into a titles-only list
 - **Daily summaries are scannable**: the generated block uses `今日重点` / `关键判断` / `文档与标签` instead of long semicolon-heavy lines
 - **Saved notes are verifiable**: the helper can reread a saved note, check `word_count`, and fix it when needed
 - **Weekly reports can produce a shareable brief**: the helper reads the saved weekly report and prints a compact version
@@ -124,6 +124,15 @@ python scripts/recap_manager.py append-entry \
 ```
 
 `--work-items` accepts a comma-separated mixture of complete Obsidian links and bare IDs. Complete links are preserved; bare IDs are rendered as inline code.
+
+Each rendered field has a character budget — `--conclusion` 120, `--problem` 132, `--solution` 140, `--key-points` 140 — and `--key-points` renders at most two atomic points. **An entry that exceeds any of these is refused before anything is written**, and the command exits `2` naming each overflowing flag, by how much, and the text that would have been cut:
+
+```
+条目字段超长，没有写入任何内容。请改短后重跑（或加 --allow-truncate 接受截断）：
+  - 结果（--conclusion）154 字，上限 120 字，超出 34 字。会被切掉的是：「…也没部署」
+```
+
+Refusing is deliberate. Clipping used to happen at render time, after the entry was queued and written, and nothing in this tool rewrites an entry in place — so a sentence that lost its second half stayed that way. Shorten the field and rerun. `--allow-truncate` restores the old clipping behaviour for callers that want it.
 
 ### 2) Flush interrupted pending entries
 

@@ -454,7 +454,8 @@ Use these indexes as browsing/review surfaces inside Obsidian. Do not treat them
 - Read the target note before summarizing. Other agents and sessions append to the same daily note, so it may already contain entries for today — check for an existing entry covering the same work instead of adding a near-duplicate, and give the entry a title that distinguishes it from similarly-named work already there.
 - When a session spans past midnight, file each work item under the date it actually happened rather than forcing everything into today's note. Creating the earlier date's note is correct and keeps weekly synthesis accurate.
 - Never end a session recap without the session sweep, and never pad the sweep to look thorough. Both failures cost the user the same thing: a list they stop trusting. One line saying there are no open items is a valid result.
-- After every write, reread the saved file and confirm the fields are complete sentences. Field limits truncate, and a truncated line is only marked with a trailing `…`; if a line lost its point, rewrite it shorter rather than leaving the fragment.
+- Entry fields have character budgets (结果 120、问题 132、处理 140、要点 140，要点 also renders at most 2 atomic points). `append-entry` **refuses over-long input and writes nothing**, printing which flag overflowed by how much and what would have been cut. Shorten that field and rerun — do not reach for `--allow-truncate`, which exists only for callers that genuinely want the old clipping behaviour. There is no command that rewrites an entry after it lands, so the check before the write is the only chance to get it right.
+- After every write, reread the saved file and confirm the fields are complete sentences.
 
 ## Success bar
 

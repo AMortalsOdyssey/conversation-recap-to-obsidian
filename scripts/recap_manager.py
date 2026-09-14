@@ -618,6 +618,70 @@ def squash_spaces(text: str) -> str:
     return re.sub(r'\s+', ' ', text or '').strip()
 
 
+class EntryTooLongError(ValueError):
+    """Raised when a session entry would be clipped. Carries an actionable message.
+
+    Separate from plain ValueError so main() can print it as guidance and exit,
+    instead of dumping a traceback for what is a "rewrite your input" result.
+    """
+
+
+# Per-field character budgets for a session entry. These keep an entry scannable;
+# they are not a suggestion, so `append-entry` now refuses input that exceeds them
+# instead of quietly cutting it. See check_entry_field_lengths for why.
+ENTRY_FIELD_LIMITS = {
+    'conclusion': 120,
+    'problem': 132,
+    'solution': 140,
+    'key_points': 140,
+}
+
+# 要点 renders at most this many atomic points; extras used to vanish with no marker.
+ENTRY_KEY_POINT_LIMIT = 2
+
+ENTRY_FIELD_LABELS = {
+    'conclusion': ('结果', '--conclusion'),
+    'problem': ('问题', '--problem'),
+    'solution': ('处理', '--solution'),
+    'key_points': ('要点', '--key-points'),
+}
+
+
+def check_entry_field_lengths(payload: Dict[str, str]) -> List[str]:
+    """Report every entry field that would be cut, as actionable messages.
+
+    Truncation used to happen at render time, after the entry was already queued
+    and written. By then the writer had no way back: there is no command that
+    rewrites an entry in place, so a clipped 要点 stayed clipped and the reader was
+    left with a sentence that stops mid-word. Checking before anything is written
+    turns an unrecoverable state into a fixable one — the caller shortens the text
+    and runs the command again.
+
+    Returns an empty list when the entry fits.
+    """
+    problems: List[str] = []
+    for field, limit in ENTRY_FIELD_LIMITS.items():
+        raw = payload.get(field) or ''
+        text = squash_spaces(raw)
+        if field == 'key_points':
+            points = split_atomic_points(text)
+            if len(points) > ENTRY_KEY_POINT_LIMIT:
+                dropped = '；'.join(points[ENTRY_KEY_POINT_LIMIT:])
+                problems.append(
+                    f'要点（--key-points）只渲染前 {ENTRY_KEY_POINT_LIMIT} 条，你给了 {len(points)} 条，'
+                    f'第 {ENTRY_KEY_POINT_LIMIT + 1} 条起会整条丢掉：「{shorten_text(dropped, 40)}」'
+                )
+            text = '；'.join(points[:ENTRY_KEY_POINT_LIMIT]) or text
+        if len(text) <= limit:
+            continue
+        label, flag = ENTRY_FIELD_LABELS[field]
+        problems.append(
+            f'{label}（{flag}）{len(text)} 字，上限 {limit} 字，超出 {len(text) - limit} 字。'
+            f'会被切掉的是：「…{text[limit:][:60]}」'
+        )
+    return problems
+
+
 def shorten_text(text: str, limit: int = 76) -> str:
     """Shorten text to limit, always marking that something was dropped.
 
@@ -1302,14 +1366,14 @@ def build_entry_block(args) -> str:
     tags.extend(derive_tags_from_title(title))
     links = [x.strip() for x in (args.links or '').split(',') if x.strip()]
     work_items = parse_work_items_arg(getattr(args, 'work_items', '') or '')
-    key_points = '；'.join(split_atomic_points(args.key_points)[:2]) or args.key_points
-    lines = [f'#### {title} — {now}', '', f'- **结果**: {shorten_text(args.conclusion, 120)}']
+    key_points = '；'.join(split_atomic_points(args.key_points)[:ENTRY_KEY_POINT_LIMIT]) or args.key_points
+    lines = [f'#### {title} — {now}', '', f'- **结果**: {shorten_text(args.conclusion, ENTRY_FIELD_LIMITS["conclusion"])}']
     problem = squash_spaces(args.problem or '')
     if problem:
-        lines.append(f'- **问题**: {shorten_text(problem, 132)}')
+        lines.append(f'- **问题**: {shorten_text(problem, ENTRY_FIELD_LIMITS["problem"])}')
     lines.extend([
-        f'- **处理**: {shorten_text(args.solution, 140)}',
-        f'- **要点**: {shorten_text(key_points, 140)}',
+        f'- **处理**: {shorten_text(args.solution, ENTRY_FIELD_LIMITS["solution"])}',
+        f'- **要点**: {shorten_text(key_points, ENTRY_FIELD_LIMITS["key_points"])}',
     ])
     if work_items:
         lines.append(f'- **工作项**: {render_work_items_line(work_items, limit=3)}')
@@ -1555,7 +1619,17 @@ def cmd_append_entry(args):
     args.time = entry_time
     warn_entry_date_source(source, date, (getattr(args, 'cli_session', '') or '').strip())
     path = daily_path(config, date)
-    entry_id = enqueue_entry(config, date, entry_payload_from_args(args))
+    payload = entry_payload_from_args(args)
+    if not getattr(args, 'allow_truncate', False):
+        # Refuse before writing. Nothing is queued, so rerunning with shorter text
+        # leaves one clean entry instead of a clipped one plus a near-duplicate fix.
+        too_long = check_entry_field_lengths(payload)
+        if too_long:
+            raise EntryTooLongError(
+                '条目字段超长，没有写入任何内容。请改短后重跑（或加 --allow-truncate 接受截断）：\n  - '
+                + '\n  - '.join(too_long)
+            )
+    entry_id = enqueue_entry(config, date, payload)
     flush_pending(config)
     status, error = queue_entry_result(config, entry_id)
     if status != 'done':
@@ -1749,6 +1823,13 @@ def main():
     a.add_argument('--links', default='')
     a.add_argument('--work-items', default='')
     a.add_argument('--tags', default='')
+    a.add_argument(
+        '--allow-truncate',
+        action='store_true',
+        help='Write the entry even when a field exceeds its budget, cutting it with an '
+             'ellipsis. Off by default: an over-long field is refused before anything is '
+             'written, because no command can rewrite an entry afterwards.',
+    )
     a.set_defaults(func=cmd_append_entry)
 
     f = sub.add_parser('flush-pending', help='Flush queued session entries into their daily notes.')
@@ -1804,7 +1885,13 @@ def main():
     ib.set_defaults(func=cmd_ensure_index_base)
 
     args = ap.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except EntryTooLongError as exc:
+        # Not a crash: the caller needs to rewrite and rerun, so print the guidance
+        # rather than a traceback. Every other exception keeps its traceback.
+        print(exc, file=sys.stderr)
+        raise SystemExit(2)
 
 
 if __name__ == '__main__':

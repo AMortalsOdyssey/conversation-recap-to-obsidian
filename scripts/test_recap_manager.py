@@ -999,3 +999,136 @@ class MonthlyReviewTests(unittest.TestCase):
         self.assertIn('type == "monthly-goal-review"', content)
         self.assertEqual(recap_manager.base_index_path({'index_dir': 'index'}, 'monthly'), 'index/Monthly Reviews.base')
 
+
+
+class EntryLengthGuardTests(unittest.TestCase):
+    """append-entry must refuse over-long fields instead of silently clipping them.
+
+    Truncation used to happen at render time, after the entry was queued and
+    written, and no command rewrites an entry in place — so a clipped 要点 stayed
+    clipped forever. These tests pin the check to *before* the write.
+    """
+
+    @staticmethod
+    def payload(**overrides):
+        base = {
+            'title': '长度守卫',
+            'problem': '',
+            'solution': '把校验挪到写入之前。',
+            'conclusion': '条目不再被悄悄截断。',
+            'key_points': '写入前拦住，比写完再补救便宜。',
+            'links': '',
+            'tags': '',
+            'time': '09:00',
+            'work_items': '',
+        }
+        base.update(overrides)
+        return base
+
+    def test_fitting_entry_reports_no_problem(self):
+        self.assertEqual(recap_manager.check_entry_field_lengths(self.payload()), [])
+
+    def test_over_long_field_is_reported_with_flag_and_overflow(self):
+        limit = recap_manager.ENTRY_FIELD_LIMITS['solution']
+        problems = recap_manager.check_entry_field_lengths(
+            self.payload(solution='处' * (limit + 12))
+        )
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn('--solution', problems[0])
+        self.assertIn(f'上限 {limit} 字', problems[0])
+        self.assertIn('超出 12 字', problems[0])
+
+    def test_third_key_point_is_reported_because_it_would_vanish(self):
+        points = '；'.join(['第一条结论', '第二条结论', '第三条结论'])
+        problems = recap_manager.check_entry_field_lengths(self.payload(key_points=points))
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn('第三条结论', problems[0])
+
+    def test_empty_problem_is_not_flagged(self):
+        # --problem is optional; an omitted field must not look like a violation.
+        self.assertEqual(recap_manager.check_entry_field_lengths(self.payload(problem='')), [])
+
+    def test_append_entry_writes_nothing_when_a_field_is_too_long(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_test_config(root)
+            limit = recap_manager.ENTRY_FIELD_LIMITS['conclusion']
+            bin_, vault_, vpath, ddir, qdb = (
+                cfg['obsidian_bin'], cfg['vault'], cfg['vault_path'], cfg['daily_dir'], cfg['queue_db'])
+
+            class Args:
+                config = None
+                obsidian_bin = bin_
+                vault = vault_
+                vault_path = vpath
+                daily_dir = ddir
+                weekly_dir = None
+                monthly_dir = None
+                index_dir = None
+                queue_db = qdb
+                date = '2026-08-10'
+                time = '10:00'
+                cli_session = ''
+                title = '超长条目'
+                problem = ''
+                solution = '短的。'
+                conclusion = '结' * (limit + 5)
+                key_points = '短的。'
+                links = ''
+                work_items = ''
+                tags = ''
+                allow_truncate = False
+
+            with self.assertRaises(ValueError) as caught:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    recap_manager.cmd_append_entry(Args)
+
+            note = root / 'vault' / 'daily' / '2026' / '08' / '2026-08-10.md'
+            with contextlib.closing(recap_manager.queue_connect(cfg)) as conn:
+                queued = conn.execute('SELECT COUNT(*) FROM entry_queue').fetchone()[0]
+
+            self.assertIn('--conclusion', str(caught.exception))
+            self.assertIn('没有写入任何内容', str(caught.exception))
+            self.assertFalse(note.exists())
+            self.assertEqual(queued, 0)
+
+    def test_allow_truncate_restores_the_old_clipping_behaviour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_test_config(root)
+            limit = recap_manager.ENTRY_FIELD_LIMITS['conclusion']
+            bin_, vault_, vpath, ddir, qdb = (
+                cfg['obsidian_bin'], cfg['vault'], cfg['vault_path'], cfg['daily_dir'], cfg['queue_db'])
+
+            class Args:
+                config = None
+                obsidian_bin = bin_
+                vault = vault_
+                vault_path = vpath
+                daily_dir = ddir
+                weekly_dir = None
+                monthly_dir = None
+                index_dir = None
+                queue_db = qdb
+                date = '2026-08-10'
+                time = '10:00'
+                cli_session = ''
+                title = '允许截断'
+                problem = ''
+                solution = '短的。'
+                conclusion = '结' * (limit + 5)
+                key_points = '短的。'
+                links = ''
+                work_items = ''
+                tags = ''
+                allow_truncate = True
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                recap_manager.cmd_append_entry(Args)
+
+            note = (root / 'vault' / 'daily' / '2026' / '08' / '2026-08-10.md').read_text()
+
+            self.assertIn('#### 允许截断 — 10:00', note)
+            self.assertIn('…', note)
