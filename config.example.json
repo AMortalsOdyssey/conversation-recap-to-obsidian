@@ -6,5 +6,7 @@
   "monthly_dir": "monthly",
   "index_dir": "index",
   "queue_db": "",
-  "obsidian_bin": "obsidian"
+  "obsidian_bin": "obsidian",
+  "progress_notes": {},
+  "weekly_style_reference": ""
 }

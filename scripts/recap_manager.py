@@ -6,12 +6,14 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, contextmanager
+import tempfile
+from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 from typing import List, Dict, Any
 
@@ -552,12 +554,20 @@ def parse_structured_fields(body: str) -> Dict[str, str]:
         '文档': 'links',
         '工作项': 'work_items',
         '标签': 'tags',
+        '观测': 'observations',
+        '进展': 'progress',
+        '项目进展': 'tracking',
     }
     out = {v: '' for v in labels.values()}
     for line in body.splitlines():
         m = re.match(r'^-\s+\*\*(.+?)\*\*:\s*(.*)$', line.strip())
         if m and m.group(1) in labels:
-            out[labels[m.group(1)]] = m.group(2).strip()
+            key = labels[m.group(1)]
+            value = m.group(2).strip()
+            if key == 'observations':
+                out[key] = '\n'.join(filter(None, [out[key], value]))
+            else:
+                out[key] = value
     return out
 
 
@@ -634,6 +644,7 @@ ENTRY_FIELD_LIMITS = {
     'problem': 132,
     'solution': 140,
     'key_points': 140,
+    'progress': 160,
 }
 
 # 要点 renders at most this many atomic points; extras used to vanish with no marker.
@@ -644,6 +655,7 @@ ENTRY_FIELD_LABELS = {
     'problem': ('问题', '--problem'),
     'solution': ('处理', '--solution'),
     'key_points': ('要点', '--key-points'),
+    'progress': ('进展', '--progress'),
 }
 
 
@@ -651,11 +663,8 @@ def check_entry_field_lengths(payload: Dict[str, str]) -> List[str]:
     """Report every entry field that would be cut, as actionable messages.
 
     Truncation used to happen at render time, after the entry was already queued
-    and written. By then the writer had no way back: there is no command that
-    rewrites an entry in place, so a clipped 要点 stayed clipped and the reader was
-    left with a sentence that stops mid-word. Checking before anything is written
-    turns an unrecoverable state into a fixable one — the caller shortens the text
-    and runs the command again.
+    and written, leaving incomplete sentences in the note. Refuse before queuing
+    so the caller can shorten the input and retry without repairing a saved note.
 
     Returns an empty list when the entry fits.
     """
@@ -862,6 +871,12 @@ def gather_week_items(config: Dict[str, Any], week_start: dt.date, week_end: dt.
                     item['key_points'].append(fields['key_points'])
                 if fields['conclusion']:
                     item['conclusions'].append(fields['conclusion'])
+                if fields['progress']:
+                    item.setdefault('progress', []).append(f'{d.isoformat()} · {fields["progress"]}')
+                if fields['tracking']:
+                    item.setdefault('tracking', []).append(fields['tracking'])
+                for observation in fields['observations'].splitlines():
+                    item.setdefault('observations', []).append(f'{d.isoformat()} · {observation}')
                 item['links'].extend(extract_wikilinks(fields.get('links', '')))
                 item['links'].extend(extract_inline_paths(fields.get('links', '')))
                 item['work_items'].extend(parse_rendered_work_items(fields.get('work_items', '')))
@@ -905,6 +920,12 @@ def build_weekly_report(week_start: dt.date, week_end: dt.date, items: Dict[str,
                 f'- 相关文档：{render_link_line(uniq_keep_order(item["links"]))}',
             ]
             referenced_work_items = item.get('work_items', [])
+            for progress in uniq_keep_order(item.get('progress', [])):
+                body_lines.append(f'- 阶段进展：{progress}')
+            for tracking in uniq_keep_order(item.get('tracking', [])):
+                body_lines.append(f'- 项目进展：{tracking}')
+            for observation in uniq_keep_order(item.get('observations', [])):
+                body_lines.append(f'- 观测：{observation}')
             if referenced_work_items:
                 body_lines.append(f'- 相关工作项：{render_work_items_line(referenced_work_items)}')
             body_lines += [f'- 标签：{render_tags_line(item["tags"])}', '']
@@ -972,6 +993,9 @@ def gather_month_entries(config: Dict[str, Any], year: int, month: int) -> Dict[
                 'solution': fields['solution'],
                 'conclusion': fields['conclusion'],
                 'key_points': fields['key_points'],
+                'observations': fields['observations'],
+                'progress': fields['progress'],
+                'tracking': fields['tracking'],
                 'links': uniq_keep_order(extract_wikilinks(fields.get('links', '')) + extract_inline_paths(fields.get('links', ''))),
                 'work_items': uniq_keep_order(parse_rendered_work_items(fields.get('work_items', ''))),
                 'tags': tags,
@@ -1031,7 +1055,7 @@ def build_month_ledger(inv: Dict[str, Any], included: List[Dict[str, Any]], excl
     lines.append(f"- 范围规则：{scope_desc or '无（全部纳入）'}")
     lines.append('- 说明：AI 生成的今日总结块不计入；每条只带日报里的结构化字段，判断与归并留给复盘者')
     if brief:
-        lines.append('- 精简版：每条只保留结果与工作项，归并工作线用；核对交付边界时回到完整版或原日报')
+        lines.append('- 精简版：保留结果、处理、要点、阶段进展、工作项、关键观测与来源；问题和详细指标沿来源回查')
     lines.append('')
     lines.append('## 纳入条目（按日期）')
     current = None
@@ -1041,13 +1065,19 @@ def build_month_ledger(inv: Dict[str, Any], included: List[Dict[str, Any]], excl
             lines += ['', f"### {current}"]
         head = f"#### {e['title']}" + (f" — {e['time']}" if e['time'] else '')
         lines += ['', head]
-        field_order = (('结果', 'conclusion'),) if brief else (('结果', 'conclusion'), ('问题', 'problem'), ('处理', 'solution'), ('要点', 'key_points'))
+        field_order = (('结果', 'conclusion'), ('处理', 'solution'), ('要点', 'key_points'), ('进展', 'progress')) if brief else (('结果', 'conclusion'), ('问题', 'problem'), ('处理', 'solution'), ('要点', 'key_points'), ('进展', 'progress'))
         for label, key in field_order:
-            if e[key]:
+            if e.get(key):
                 lines.append(f"- {label}: {e[key]}")
+        for observation in e.get('observations', '').splitlines():
+            lines.append(f'- 观测: {observation}')
+        if e.get('tracking'):
+            lines.append(f'- 项目进展: {e["tracking"]}')
+        if brief and not e.get('observations'):
+            lines.append('- 观测待核对: 无独立观测字段，回查原日报及其实施记录中的数据与表现')
         if e['work_items']:
             lines.append(f"- 工作项: {' · '.join(work_item_display(w) for w in e['work_items'])}")
-        if not brief and e['links']:
+        if e['links']:
             lines.append(f"- 文档: {' · '.join(e['links'])}")
         if not brief and e['tags']:
             lines.append(f"- 标签: {' '.join('#' + t.lstrip('#') for t in e['tags'])}")
@@ -1375,6 +1405,12 @@ def build_entry_block(args) -> str:
         f'- **处理**: {shorten_text(args.solution, ENTRY_FIELD_LIMITS["solution"])}',
         f'- **要点**: {shorten_text(key_points, ENTRY_FIELD_LIMITS["key_points"])}',
     ])
+    for observation in normalize_observations(getattr(args, 'observations', '')).splitlines():
+        lines.append(f'- **观测**: {observation}')
+    if getattr(args, 'progress', ''):
+        lines.append(f'- **进展**: {squash_spaces(args.progress)}')
+    if getattr(args, 'tracking', ''):
+        lines.append(f'- **项目进展**: {squash_spaces(args.tracking)}')
     if work_items:
         lines.append(f'- **工作项**: {render_work_items_line(work_items, limit=3)}')
     lines.extend([
@@ -1507,6 +1543,12 @@ def warn_entry_date_source(source: str, date: dt.date, session_id: str) -> None:
     )
 
 
+def normalize_observations(value: str | List[str]) -> str:
+    """Keep each record whole, including units, scope and source; never budget-clip it."""
+    records = value if isinstance(value, list) else (value or '').splitlines()
+    return '\n'.join(squash_spaces(record) for record in records if record.strip())
+
+
 def entry_payload_from_args(args) -> Dict[str, str]:
     return {
         'title': args.title,
@@ -1518,6 +1560,9 @@ def entry_payload_from_args(args) -> Dict[str, str]:
         'tags': args.tags,
         'time': args.time or '',
         'work_items': getattr(args, 'work_items', '') or '',
+        'observations': normalize_observations(getattr(args, 'observations', '')),
+        'progress': squash_spaces(getattr(args, 'progress', '') or ''),
+        'tracking': squash_spaces(getattr(args, 'tracking', '') or ''),
     }
 
 
@@ -1620,6 +1665,12 @@ def cmd_append_entry(args):
     warn_entry_date_source(source, date, (getattr(args, 'cli_session', '') or '').strip())
     path = daily_path(config, date)
     payload = entry_payload_from_args(args)
+    session_review = getattr(args, 'session_review', '')
+    if session_review:
+        # Mode 1 can carry verified source coverage without putting private
+        # transcript paths or bulk evidence into the human-readable Daily Note.
+        from session_archive import verify_review
+        payload['session_source_review'] = verify_review(session_review)
     if not getattr(args, 'allow_truncate', False):
         # Refuse before writing. Nothing is queued, so rerunning with shorter text
         # leaves one clean entry instead of a clipped one plus a near-duplicate fix.
@@ -1634,7 +1685,88 @@ def cmd_append_entry(args):
     status, error = queue_entry_result(config, entry_id)
     if status != 'done':
         raise RuntimeError(error or f'queued entry {entry_id} did not reach done status')
-    print(path)
+    if getattr(args, 'json_result', False):
+        print(json.dumps({'path': path, 'entry_id': entry_id,
+                          'session_review': payload.get('session_source_review')}, ensure_ascii=False))
+    else:
+        print(path)
+
+
+def finalize_session(config, entry_ids, content_reviewed=False):
+    """Read-only Daily verification followed by bounded session-cache cleanup."""
+    if not content_reviewed:
+        raise ValueError('compare all reviewed facts, boundaries and open work with saved notes before finalizing')
+    ids = sorted(set(entry_ids))
+    if not ids or len(ids) != len(entry_ids):
+        raise ValueError('provide each completed recap entry id exactly once')
+    import session_archive as archive
+    with closing(queue_connect(config)) as conn, ExitStack() as locks:
+        # Same lock order as flush_pending: queue, Daily files, archive.
+        conn.execute('BEGIN IMMEDIATE')
+        rows = conn.execute('SELECT id,status,date,payload FROM entry_queue WHERE id IN (' +
+                            ','.join('?' for _ in ids) + ') ORDER BY id', ids).fetchall()
+        if len(rows) != len(ids) or any(row[1] != 'done' for row in rows):
+            raise ValueError('every recap entry must have completed writeback before cleanup')
+        parsed = [(row, json.loads(row[3])) for row in rows]
+        review_info = parsed[0][1].get('session_source_review')
+        if not review_info or any(payload.get('session_source_review') != review_info for _, payload in parsed):
+            raise ValueError('all entries must reference the same verified session review')
+        related = []
+        for row in conn.execute('SELECT id,status,payload FROM entry_queue WHERE payload LIKE ?',
+                                ('%' + review_info['snapshot_id'] + '%',)):
+            ref = json.loads(row[2]).get('session_source_review', {})
+            if (ref.get('session_id'), ref.get('snapshot_id')) == (review_info['session_id'], review_info['snapshot_id']):
+                related.append(row[0])
+        if sorted(related) != ids:
+            raise ValueError('include all queued entries for this snapshot; incomplete recaps cannot be cleaned')
+        paths = {daily_path(config, parse_date(row[2])) for row, _ in parsed}
+        for path in sorted(paths):
+            locks.enter_context(note_lock(config, path))
+        texts = {}
+        for path in paths:
+            text = read_note_direct(config, path)
+            meta, body = split_frontmatter(text)
+            if (int(meta.get('word_count', -1)) != count_body_chars(body.rstrip() + '\n') or
+                    text.count(START) != 1 or text.count(END) != 1 or text.index(START) >= text.index(END)):
+                raise ValueError('saved Daily Note failed word-count or summary-marker verification; cache retained')
+            texts[path] = remove_generated_block(text)
+        targets = []
+        for row, payload in parsed:
+            path = daily_path(config, parse_date(row[2]))
+            block = build_entry_block(argparse.Namespace(**payload)).strip()
+            if texts[path].count(block) != 1:
+                raise ValueError('saved Daily entry differs from queued content; cache retained')
+            resolved = note_fs_path(config, path).resolve()
+            folder = Path(review_info['facts_path']).parent.parent.parent.resolve()
+            vault = resolve_vault_root(config).resolve()
+            if path_is_within(folder, vault) or path_is_within(resolved, folder):
+                raise ValueError('cleanup archive and Daily Note storage must be separate')
+            targets.append({'entry_id': row[0], 'queue_db': str(queue_db_path(config)), 'path': str(resolved),
+                            'date': row[2], 'title': payload['title'],
+                            'entry_sha256': hashlib.sha256(block.encode()).hexdigest()})
+        result = archive.finalize_review(review_info, targets)
+        for row, payload in parsed:
+            payload['session_cleanup'] = {'progress_path': result['progress_path'],
+                                          'snapshot_id': result['snapshot_id'],
+                                          'completed_at': result['completed_at']}
+            conn.execute('UPDATE entry_queue SET payload=? WHERE id=?',
+                         (json.dumps(payload, ensure_ascii=False, sort_keys=True), row[0]))
+        conn.commit()
+        return result
+
+
+def cmd_finalize_session(args):
+    result = finalize_session(load_config(args), args.entry_id, args.content_reviewed)
+    helper = Path.home() / '.codex/storage-cleanup/session_artifacts.py'
+    session_id = Path(result['progress_path']).parent.name
+    if helper.is_file() and session_id == os.environ.get('CODEX_SESSION_ID'):
+        try:
+            cleanup = subprocess.run([sys.executable, '-B', str(helper), 'recap'],
+                                     capture_output=True, text=True, timeout=120)
+            result['artifact_cleanup'] = json.loads(cleanup.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result['artifact_cleanup'] = {'status': 'skipped', 'reason': str(exc)}
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
 
 
 def cmd_flush_pending(args):
@@ -1674,6 +1806,65 @@ def cmd_replace_summary(args):
     print(path)
 
 
+def cmd_replace_daily(args):
+    """Apply an explicitly requested rewrite without losing concurrent additions."""
+    config = load_config(args)
+    date = parse_date(args.date)
+    path = daily_path(config, date)
+    expected = args.expected_sha256.lower()
+    if not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('expected_sha256 must be the SHA-256 of the note read before editing')
+    candidate = Path(args.file).expanduser().resolve()
+    vault_root = resolve_vault_root(config)
+    if vault_root is not None and path_is_within(candidate, vault_root.resolve()):
+        raise ValueError('prepare the replacement outside the vault')
+    replacement = candidate.read_text(encoding='utf-8')
+    meta, body = split_frontmatter(replacement)
+    if str(meta.get('date')) != date.isoformat() or meta.get('type') != 'daily':
+        raise ValueError('replacement must be a daily note with the requested date')
+    if body.lstrip().splitlines()[:1] != [f'# {date.isoformat()}']:
+        raise ValueError('replacement must retain the daily date heading')
+    if (replacement.count(START), replacement.count(END)) not in ((0, 0), (1, 1)):
+        raise ValueError('replacement has missing or duplicate summary markers')
+    if START in replacement and replacement.index(START) > replacement.index(END):
+        raise ValueError('replacement summary markers are reversed')
+    body = body.rstrip() + '\n'
+    meta['word_count'] = count_body_chars(body)
+    updated = render_note(meta, body)
+    with note_lock(config, path):
+        target = note_fs_path(config, path)
+        if target is None:
+            raise RuntimeError('vault path is unresolved')
+        target = target.resolve(strict=True)
+        original = target.read_bytes()
+        if hashlib.sha256(original).hexdigest() != expected:
+            raise ValueError('daily note changed; reread and merge new content before rewriting')
+        backup = queue_db_path(config).parent / 'backups' / f'{date.isoformat()}-{expected}.md'
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if not backup.exists():
+            with backup.open('xb') as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(original)
+                handle.flush()
+                os.fsync(handle.fileno())
+        elif backup.read_bytes() != original:
+            raise ValueError('existing backup does not match the original note')
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.recap-', delete=False) as handle:
+                temp_path = Path(handle.name)
+                os.fchmod(handle.fileno(), target.stat().st_mode & 0o777)
+                handle.write(updated.encode('utf-8'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, target)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+    print(json.dumps({'path': path, 'backup': str(backup),
+                      'word_count': meta['word_count']}, ensure_ascii=False))
+
+
 def cmd_generate_weekly_auto(args):
     config = load_config(args)
     anchor = dt.date.today() - dt.timedelta(days=7) if args.mode == 'last-week' else (parse_date(args.date) if args.date else dt.date.today())
@@ -1682,6 +1873,13 @@ def cmd_generate_weekly_auto(args):
     content = build_weekly_report(week_start, week_end, items)
     path = weekly_path(config, week_end)
     with note_lock(config, path):
+        try:
+            existing = (read_note_direct(config, path) if resolve_vault_root(config) is not None
+                        else read_note(config, path))
+        except FileNotFoundError:
+            existing = ''
+        if split_frontmatter(existing)[0].get('type') == 'weekly-report':
+            raise ValueError('reviewed weekly report exists; use weekly_review.py save-weekly with its original SHA-256')
         create_or_overwrite_note(config, path, content)
     print(path)
 
@@ -1694,7 +1892,11 @@ def cmd_print_weekly_brief(args):
         anchor = dt.date.today() - dt.timedelta(days=7) if args.mode == 'last-week' else (parse_date(args.date) if args.date else dt.date.today())
         path = weekly_path(config, sunday_for(anchor))
     note = read_note(config, path)
-    print(build_weekly_brief_from_note(note, limit=args.limit))
+    if split_frontmatter(note)[0].get('type') == 'weekly-report':
+        from weekly_review import weekly_brief
+        print(weekly_brief(note))
+    else:
+        print(build_weekly_brief_from_note(note, limit=args.limit))
 
 
 def cmd_verify_note(args):
@@ -1713,6 +1915,10 @@ def cmd_verify_note(args):
     marker_ok = text.count(START) == text.count(END)
     is_monthly = meta.get('type') == 'monthly-goal-review'
     monthly = monthly_note_checks(config, meta, body, text) if is_monthly else {}
+    weekly = {}
+    if meta.get('type') == 'weekly-report':
+        from weekly_review import weekly_checks
+        weekly = {'weekly_form': weekly_checks(text)}
     dirty = False
     if args.fix and (stored != actual or not stored_raw):
         meta['word_count'] = actual
@@ -1736,6 +1942,7 @@ def cmd_verify_note(args):
         'fixed': dirty,
     }
     result.update(monthly)
+    result.update(weekly)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
 
 
@@ -1811,6 +2018,9 @@ def main():
              'recap written days later still lands on the day the work happened.',
     )
     a.add_argument('--title', required=True)
+    a.add_argument('--session-review', default='',
+                   help='Verified facts.json from session_archive.py review; validates saved source coverage before queueing a session recap.')
+    a.add_argument('--json-result', action='store_true', help='Return the queue entry id and note path for final recap verification and cleanup.')
     a.add_argument(
         '--problem',
         default='',
@@ -1820,6 +2030,11 @@ def main():
     a.add_argument('--solution', required=True)
     a.add_argument('--conclusion', required=True)
     a.add_argument('--key-points', required=True)
+    a.add_argument('--progress', default='', help='Optional cross-day relationship, stage advance and remaining dependency; avoid repeating the result.')
+    a.add_argument('--tracking', default='', help='Verified wikilink to the dated project-progress event; kept in later weekly/monthly inventories.')
+    a.add_argument('--observation', dest='observations', action='append', default=[],
+                   help='Concise additional metric/finding with necessary scope and limits; '
+                        'link detailed evidence through --links. Supplied text is not clipped.')
     a.add_argument('--links', default='')
     a.add_argument('--work-items', default='')
     a.add_argument('--tags', default='')
@@ -1828,9 +2043,17 @@ def main():
         action='store_true',
         help='Write the entry even when a field exceeds its budget, cutting it with an '
              'ellipsis. Off by default: an over-long field is refused before anything is '
-             'written, because no command can rewrite an entry afterwards.',
+             'written. Prefer rewriting the input rather than accepting data loss.',
     )
     a.set_defaults(func=cmd_append_entry)
+
+    fs = sub.add_parser('finalize-session', help='Verify all saved recap entries, then remove only their reviewed temporary archive and save continuation progress.')
+    add_common_args(fs)
+    fs.add_argument('--entry-id', type=int, action='append', required=True,
+                    help='Completed queue entry id returned by append-entry --json-result; repeat for every entry in the recap.')
+    fs.add_argument('--content-reviewed', action='store_true',
+                    help='The recap author compared all facts and open items with their durable destinations; this is not a substitute for that review.')
+    fs.set_defaults(func=cmd_finalize_session)
 
     f = sub.add_parser('flush-pending', help='Flush queued session entries into their daily notes.')
     add_common_args(f)
@@ -1846,6 +2069,13 @@ def main():
     r.add_argument('--date', required=True)
     r.add_argument('--file', required=True)
     r.set_defaults(func=cmd_replace_summary)
+
+    rd = sub.add_parser('replace-daily', help='Apply a requested daily rewrite with backup and concurrent-change protection.')
+    add_common_args(rd)
+    rd.add_argument('--date', required=True)
+    rd.add_argument('--file', required=True, help='Complete revised daily note prepared outside the vault.')
+    rd.add_argument('--expected-sha256', required=True, help='SHA-256 of the original note before preparing the rewrite.')
+    rd.set_defaults(func=cmd_replace_daily)
 
     w = sub.add_parser('generate-weekly-auto', help='Read daily notes for a week and generate a weekly report grouped by work item.')
     add_common_args(w)
@@ -1869,7 +2099,7 @@ def main():
     im.add_argument('--keywords', default='', help='Comma-separated title keywords that put an entry in scope.')
     im.add_argument('--project', default='', help='Project name used only to suggest the monthly note path.')
     im.add_argument('--format', choices=['markdown', 'json'], default='markdown')
-    im.add_argument('--brief', action='store_true', help='Markdown only: keep title, 结果 and 工作项 per entry for a first grouping pass.')
+    im.add_argument('--brief', action='store_true', help='Keep results, concrete handling, key points/boundaries, progress, work items, observations and sources; omit problem text and tags.')
     im.add_argument('--out', default='', help='Write the ledger to this file outside the vault instead of stdout.')
     im.set_defaults(func=cmd_inventory_month)
 

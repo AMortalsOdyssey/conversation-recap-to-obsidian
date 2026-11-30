@@ -1,7 +1,9 @@
 import datetime as dt
+import argparse
 import contextlib
 import io
 import json
+import hashlib
 import multiprocessing
 import os
 import signal
@@ -64,6 +66,101 @@ def make_test_config(root: Path):
         'index_dir': 'index',
         'queue_db': str(root / 'state' / 'queue.db'),
     }
+
+
+class DailyRewriteTests(unittest.TestCase):
+    def test_progress_survives_append_queue_weekly_and_monthly(self):
+        subprocess.run([
+            sys.executable, str(Path(recap_manager.__file__)), 'append-entry',
+            '--config', str(self.config_path), '--date', '2026-08-10',
+            '--title', 'Retry recovery', '--conclusion', 'Testing passed; production pending.',
+            '--problem', 'Lost response could duplicate a charge.',
+            '--solution', 'Query the original order before retrying.',
+            '--key-points', 'Two interrupted samples; not a production rate.',
+            '--progress', 'Continues the order audit; device acceptance is next.',
+        ], check=True, stdout=subprocess.DEVNULL)
+        inv = recap_manager.gather_month_entries(self.config, 2026, 8)
+        entry = next(e for e in inv['entries'] if e['title'] == 'Retry recovery')
+        self.assertEqual(entry['progress'], 'Continues the order audit; device acceptance is next.')
+        for brief in (False, True):
+            ledger = recap_manager.build_month_ledger(inv, [entry], [], '', brief=brief)
+            for value in (entry['solution'], entry['progress'], entry['key_points'], entry['conclusion']):
+                self.assertIn(value, ledger)
+        start = dt.date(2026, 8, 10)
+        items = recap_manager.gather_week_items(self.config, start, start + dt.timedelta(days=6))
+        weekly = recap_manager.build_weekly_report(start, start + dt.timedelta(days=6), items)
+        self.assertIn(entry['progress'], weekly)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.config = make_test_config(self.root)
+        self.config_path = self.root / 'config.json'
+        self.config_path.write_text(json.dumps(self.config))
+        self.path = recap_manager.daily_path(self.config, dt.date(2026, 8, 10))
+        self.original = recap_manager.normalize_daily_note(
+            '# 2026-08-10\n\n#### Existing entry — 08:00\n- **结果**: Original evidence.\n',
+            dt.date(2026, 8, 10),
+        )
+        recap_manager.write_note_direct(self.config, self.path, self.original)
+        self.file = self.root / 'revised.md'
+        self.file.write_text(
+            '---\ndate: 2026-08-10\ntype: daily\nword_count: 1\n---\n'
+            '# 2026-08-10\n\n#### Existing entry — 08:00\n'
+            '- **结果**: Testing passed.\n'
+            '- **要点**: Production not verified; n=2 only.\n'
+            '- **观测**: Two samples: 4s and 5s.\n'
+            '- **文档**: [[implementation#Measurements]]\n'
+            + recap_manager.START + '\n## 今日总结\nKey outcome.\n' + recap_manager.END + '\n'
+        )
+        self.args = argparse.Namespace(
+            config=str(self.config_path), date='2026-08-10', file=str(self.file),
+            expected_sha256=hashlib.sha256(self.original.encode()).hexdigest(),
+        )
+
+    def apply(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            recap_manager.cmd_replace_daily(self.args)
+        return json.loads(output.getvalue())
+
+    def test_rewrite_backs_up_original_and_preserves_evidence_for_synthesis(self):
+        result = self.apply()
+        self.assertEqual(Path(result['backup']).read_bytes(), self.original.encode())
+        self.assertFalse(recap_manager.path_is_within(Path(result['backup']), Path(self.config['vault_path'])))
+        revised = recap_manager.read_note_direct(self.config, self.path)
+        meta, body = recap_manager.split_frontmatter(revised)
+        self.assertEqual(meta['word_count'], len(body))
+        self.assertEqual(revised.count(recap_manager.START), 1)
+        inv = recap_manager.gather_month_entries(self.config, 2026, 8)
+        self.assertEqual(len(inv['entries']), 1)
+        entry = inv['entries'][0]
+        self.assertIn('Production not verified', entry['key_points'])
+        self.assertIn('4s and 5s', entry['observations'])
+        self.assertTrue(any('implementation#Measurements' in link for link in entry['links']))
+        brief = recap_manager.build_month_ledger(inv, inv['entries'], [], '', brief=True)
+        self.assertIn('Production not verified; n=2 only.', brief)
+        self.assertIn('implementation#Measurements', brief)
+        self.assertIn('4s and 5s', brief)
+
+    def test_stale_rewrite_refuses_to_overwrite_another_entry(self):
+        concurrent = self.original + '\n#### Another session — 09:00\n- **结果**: Keep this.\n'
+        recap_manager.write_note_direct(self.config, self.path, concurrent)
+        with self.assertRaisesRegex(ValueError, 'daily note changed'):
+            self.apply()
+        self.assertEqual(recap_manager.read_note_direct(self.config, self.path), concurrent)
+
+    def test_invalid_date_or_markers_leave_original_untouched(self):
+        candidate = self.file.read_text()
+        for malformed in [candidate.replace('date: 2026-08-10', 'date: 2026-08-11'),
+                          candidate.replace(recap_manager.END, ''),
+                          candidate.replace(recap_manager.START, recap_manager.START * 2)]:
+            with self.subTest(candidate=malformed[:70]):
+                self.file.write_text(malformed)
+                with self.assertRaises(ValueError):
+                    self.apply()
+                self.assertEqual(recap_manager.read_note_direct(self.config, self.path), self.original)
 
 
 class DailySummaryFormatTests(unittest.TestCase):
@@ -679,6 +776,53 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ObservationRetentionTests(unittest.TestCase):
+    def test_observations_survive_queue_refresh_week_and_month(self):
+        observations = [
+            '对象=示例服务/实例A；指标=完成时长；值=12.50 s；统计=p95；'
+            '窗口=2026-09-01 09:00–10:00 UTC；n=200；环境=testing；版本=v2；'
+            '来源=平台导出 report-17；性质=实测；口径=接收到完成；限制=仅此实例。'
+            '补充条件=固定负载，同一批样本，未包含失败请求，不代表整月或所有用户。',
+            '对象=示例功能；表现=仍偶发卡顿；时间=2026-09-01；来源=本会话用户反馈；'
+            '性质=用户报告；n=未知；尚未复现，不能推算发生率。',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = make_test_config(root)
+            config_path = root / 'config.json'
+            config_path.write_text(json.dumps(config))
+            command = [sys.executable, recap_manager.__file__, 'append-entry',
+                       '--config', str(config_path), '--date', '2026-09-01',
+                       '--time', '10:00', '--title', '示例观测', '--solution', '核对样本',
+                       '--conclusion', '仍需扩大验证', '--key-points', '保留统计口径']
+            for observation in observations:
+                command.extend(['--observation', observation])
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            path = recap_manager.daily_path(config, dt.date(2026, 9, 1))
+            note = recap_manager.read_note(config, path)
+            fields = recap_manager.parse_structured_fields(recap_manager.extract_sections(note)[0]['body'])
+            self.assertEqual(fields['observations'].splitlines(), observations)
+            refreshed = recap_manager.replace_summary_block(note, recap_manager.build_daily_summary_from_note(note))
+            self.assertEqual(recap_manager.remove_generated_block(note),
+                             recap_manager.remove_generated_block(refreshed))
+            recap_manager.write_note_direct(config, path, refreshed)
+            week = recap_manager.build_weekly_report(
+                dt.date(2026, 8, 31), dt.date(2026, 9, 6),
+                recap_manager.gather_week_items(config, dt.date(2026, 8, 31), dt.date(2026, 9, 6)))
+            inv = recap_manager.gather_month_entries(config, 2026, 9)
+            self.assertEqual(len(inv['entries']), 1)
+            for text in [week, recap_manager.build_month_ledger(inv, inv['entries'], [], ''),
+                         recap_manager.build_month_ledger(inv, inv['entries'], [], '', brief=True),
+                         json.dumps(inv, ensure_ascii=False)]:
+                for observation in observations:
+                    self.assertIn(observation, text)
+            # Old pending payloads without the new field still drain normally.
+            payload = dict(title='旧条目', problem='', solution='处理', conclusion='结果',
+                           key_points='要点', links='', tags='', time='11:00')
+            recap_manager.enqueue_entry(config, dt.date(2026, 9, 1), payload)
+            self.assertEqual(recap_manager.flush_pending(config)['failed'], 0)
+
+
 class EntryDateResolutionTests(unittest.TestCase):
     """An entry must be dated by when the work happened, not by when someone
     typed 总结会话. A batch of recaps written days later used to land on the
@@ -875,7 +1019,7 @@ class MonthlyReviewTests(unittest.TestCase):
 
             brief = recap_manager.build_month_ledger(inv, included, excluded, '', brief=True)
             self.assertIn('- 结果: 后端幂等恢复已实现', brief)
-            self.assertNotIn('- 处理:', brief)
+            self.assertIn('- 处理:', brief)
             self.assertIn('精简版', brief)
 
             everything, nothing = recap_manager.scope_month_entries(inv['entries'], [], [], [])

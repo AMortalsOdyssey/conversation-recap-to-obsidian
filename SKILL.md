@@ -1,6 +1,6 @@
 ---
 name: conversation-recap-to-obsidian
-description: Use when summarizing chats or existing Obsidian daily, weekly, or monthly notes into review-ready entries, daily summaries, weekly reports, monthly goal reviews, session recaps, work-item groupings, wikilinks, tags, conclusions, key points, Obsidian Bases indexes, or concise project-grouped briefs. A session recap always ends with a response-only sweep of the conversation for unanswered questions, unconfirmed assumptions, and points the user likely scrolled past. Also use when the user says “总结会话”, “总结上周周报”, “月度 review”, “本月目标”, “可发群版本”, asks to refresh Daily Note/weekly notes, asks 还有什么遗留/漏看的, or asks to improve the recap workflow.
+description: Use when summarizing chats or existing Obsidian daily, weekly, or monthly notes into review-ready entries, daily summaries, weekly reports, monthly goal reviews, session recaps, work-item groupings, wikilinks, tags, conclusions, key points, Obsidian Bases indexes, or concise project-grouped briefs. A session recap always ends with a response-only conversation sweep in two separate blocks, “需要我答复” and “只是提醒看一眼”; empty blocks explicitly say “无”. Also use when the user says “总结会话”, “总结上周周报”, “月度 review”, “本月目标”, “可发群版本”, asks to refresh Daily Note/weekly notes, asks 还有什么遗留/漏看的, or asks to improve the recap workflow.
 ---
 
 # Conversation Recap to Obsidian
@@ -32,9 +32,9 @@ The default goal is to help the user answer:
 
 Split the work in five layers:
 
-1. **Entry layer = raw work-item capture**
+1. **Entry layer = concise work-item recap**
    - append a single session recap into the daily note
-   - preserve concrete issue / solution / conclusion / key point details
+   - preserve the outcome, core problem, key change, representative metrics and acceptance boundary
    - act as the source material for later daily and weekly synthesis
    - close by sweeping the conversation for open items and reporting them in the reply, not in the note
 
@@ -43,10 +43,11 @@ Split the work in five layers:
    - merge duplicate work threads
    - compress the day into a small number of reusable conclusions
 
-3. **Weekly layer = cross-day synthesis**
-   - merge same-topic work across multiple days
-   - rank larger / more complex items first
-   - avoid day-by-day流水账
+3. **Weekly layer = detailed explanation and delivery summary**
+   - connect continuing projects and deduplicate operational tasks across days
+   - rank by user value, measured results and delivery milestones
+   - write the detailed explanation first, then derive the three-field summary
+   - save both versions in one weekly note, preserving a supplied user final
 
 4. **Monthly goal-review layer = outcome and value synthesis**
    - inventory every Daily Note in the reporting month
@@ -59,6 +60,20 @@ Split the work in five layers:
    - verify `word_count` against the actual body character count
    - keep generated summary markers balanced
    - optionally create `.base` index files for browsing daily and weekly notes inside Obsidian
+
+### Concise notes with traceable evidence
+
+Before capturing or comparing evidence, read [references/observations.md](references/observations.md). Daily entries are for quick review: keep the result, key change, representative metrics and acceptance boundary. Store detailed measurements, deployment coordinates and verification steps once in the work item's implementation or investigation record, then link its exact section. Preserve evidence in the source; do not reproduce it all in the Daily Note.
+
+Choose facts that change the reader's understanding of delivery, impact or next action. Do not repeat the same fact across result, handling, key points and observations. Normally one or two short observation lines suffice; additional metrics belong in the linked record unless independently important to the day's conclusion. Keep environment, sample size, units and material limitations beside the claim. The daily summary then synthesizes these entries without repeating their evidence lists.
+
+Daily entries also supply future monthly reviews. Preserve enough context to explain the work's value, concrete handling, representative data, stage of delivery, and actual difficulty. Show difficulty through verified constraints or decisions (for example compatibility, incomplete evidence, cross-service consistency), not adjectives, command counts or inferred effort. For continuing work, use an optional `进展` / `--progress` line to connect the prior stage, today's advance, and remaining dependency. Reuse the same work-item ID and link the related source; distinguish continuation, a prerequisite, and a separate incident. Do not repeat the result or invent associations for standalone tasks.
+
+Write complete sentences with subjects, actions and objects. A future reviewer should understand what changed and how the evidence supports it without decoding noun stacks, slashes or internal IDs. Keep numeric definitions, sample size and acceptance limits close to the claim. The `处理` field must retain the actual method and the constraint it addressed. The monthly brief retains it alongside progress so these contributions survive synthesis.
+
+Compression is subordinate to useful meaning. Do not optimize ordinary recaps for a reduction percentage. If a user explicitly requests a percentage, verify that target but retain concrete methods, key metrics, task relationships and acceptance limits; surface a real conflict rather than producing abstract labels. Store detailed measurements once in the linked implementation record. When the Daily Note is the only source, preserve dated evidence in a linked vault-local historical record before condensing it.
+
+For a substantial historical rewrite, review a small representative sample first. Read it as a manager: can you identify the outcome/value, the specific contribution and real difficulty, representative evidence, progression across days, and what is still unproven? Repair weak entries before applying the style to the rest. Review the generated monthly ledger as well as the Daily Notes; complete inventory and correct character counts do not establish writing quality.
 
 Use scripts when they improve reliability. Do not avoid them just to stay “pure prompt only.”
 
@@ -85,6 +100,31 @@ Use this when the user has just finished one conversation or one work block and 
 
 Create a new item in the daily note as source material for later summaries.
 
+For work with continuing goals, material metrics, milestones or follow-up dependencies, also read [references/workstream-tracking.md](references/workstream-tracking.md). Link the existing workstream, append only this session’s dated advance to its progress note with `record-progress`, and keep the Daily Note’s `进展` line concise. Verify both destinations before archive cleanup. Standalone minor tasks do not need a new tracking hierarchy.
+
+For a Codex session recap, first read [references/session-archive.md](references/session-archive.md).
+Run its prepare/read/review workflow before writing: collect the final unarchived tail,
+review every saved segment, and retain sourced facts for important results, metrics,
+handling, decisions and acceptance boundaries. A compacted context summary alone
+does not establish coverage of the whole conversation. Pass the verified review to
+`append-entry --session-review` so source coverage is checked before queueing.
+Use `--json-result` to retain each queued entry id. After all entries are saved,
+finish the semantic comparison and session sweep, then run `finalize-session`
+as described in the reference. It rereads the saved entries and cleans only the
+reviewed temporary archive, leaving a small continuation record. This is the
+normal end of a successful Codex recap; it does not require a separate cleanup
+request. If verification fails, keep the archive and report the reason.
+If a source is unavailable, state the specific coverage gap; do not imply a complete
+session recap. Other agents should use their available original records and linked
+evidence; the bundled adapter currently accepts Codex JSONL only.
+
+For the current Codex chat, `finalize-session` also invokes the local artifact
+cleanup helper if installed. If the current chat's archive reports `nothing_new`,
+run `python3 ~/.codex/storage-cleanup/session_artifacts.py recap` directly when
+the helper is installed. Report files removed or any cleanup that could not
+finish. Apply this step only to Mode 1 and to registered disposable artifacts
+from earlier turns of the current chat.
+
 ### Default entry structure
 
 ```markdown
@@ -94,16 +134,21 @@ Create a new item in the daily note as source material for later summaries.
 - **问题**: ...
 - **处理**: ...
 - **要点**: ...
+- **进展**: 可选；承接什么、本日推进到哪、后续依赖，独立小任务可省略
+- **项目进展**: 可选；`--tracking` 指向台账的已核验记录，供周报和月报承接
+- **观测**: 必要的关键指标及样本、环境、时间和限制；无独立信息则省略
 - **工作项**: [[文档#^块锚|工作项ID]] · `裸工作项ID`
 - **文档**: [[...]] · [[...]]
 - **标签**: #tag-a #tag-b
 ```
 
-`问题` is optional and only rendered when `--problem` is supplied. Supply it whenever the item fixed something: it is the **only** source for the weekly `核心解决的问题` field, so an entry written without it cannot contribute that field to any later weekly report.
+`问题` is optional and only rendered when `--problem` is supplied. Supply it whenever the item fixed something: it supplies the problem statement for later synthesis (and the legacy weekly `核心解决的问题` field). A new weekly form may describe verified capability milestones, but must not invent a solved problem from missing evidence.
 
 `工作项` is optional and only rendered when `--work-items` is supplied. When the conversation contains work-item IDs, pass the 1-3 most important ones. If you know the source document, use a complete stable link such as `[[20260806_63_双姓名修复方案#^proj-mod-26806-4|PROJ-MOD-26806-4]]`; otherwise pass the bare ID, which is rendered as inline code instead of a phantom link. Never invent an ID, document path, heading, or block anchor.
 
 ### Session recap guidance
+
+`观测` is optional. Use `--observation` for a concise metric or finding that adds information beyond the other fields. Before omitting detailed evidence, verify it exists in the linked implementation record; add missing material evidence there first. One source link in `文档` can serve the whole entry. The script preserves supplied text without clipping; this is a data-integrity guarantee, not permission for unlimited detail in the Daily Note.
 
 - Prefer one concrete work item per entry.
 - If the conversation truly covered multiple unrelated things, either split into 2 entries or name the entry at a higher level.
@@ -126,7 +171,7 @@ After a session recap is written and reread, **always end the final reply with a
 
 This sweep is **response-only**. Do not write it into the daily note unless the user asks. The daily note records what happened; this tells the user what still needs their eyes.
 
-Skip it only in Modes 2–4: those synthesize notes across sessions and have no single conversation to sweep.
+Skip it only for requests solely using Modes 2–4 to synthesize notes across sessions. A request to summarize the current conversation (including “总结会话”) is Mode 1 and must include both sweep blocks, even when the work also refreshes a daily, weekly, or monthly note.
 
 #### What to look for
 
@@ -143,19 +188,27 @@ Walk the session from the first user message forward and collect, by evidence ra
 9. **Outputs not yet durable.** Committed but unpushed, written but undeployed, changed but unverified, created locally with no remote.
 10. **Deferred items with an owner elsewhere.** Anything logged into a backlog, review registry, or badcase table during the session — name it so the user knows where it now lives.
 
-#### Output shape
+#### Required output shape (MUST)
+
+Every Mode 1 session recap must retain both blocks below, in this order, using these exact labels. This requirement applies to Claude and Codex equally and takes precedence over default brevity or compression preferences.
 
 ```markdown
 ## 本次会话遗留与容易漏看的点
 
-**需要你回一句才能继续**
+**需要我答复**
+
 1. **<一句话说清是什么>** — 出现在<大致位置：哪个环节／第几轮>。不处理的后果是<具体后果>。建议：<可执行的下一步>。
 
 **只是提醒看一眼**
+
 1. **<是什么>** — <为什么容易漏>。<当前状态或我的处理>。
 ```
 
-Merge the two groups into one list when there are only a couple of items. When nothing survives the check, say so in one line — `本次会话没有遗留项，问的都答了，做的都落盘了` — and stop. Do not manufacture filler.
+- Put only unresolved matters requiring the user's answer, choice, clarification, or authorization in **需要我答复**. State what reply is needed and which step depends on it; do not turn a resolved decision or a non-blocking reminder into a new question.
+- Put informational boundaries, known failures, corrections, retained artifacts, and deferred work that do not require a user reply in **只是提醒看一眼**. List each independent matter separately with its current state and impact or next action.
+- If either block has no items, retain its label and write `无。` on a separate line beneath it. If both are empty, render both labels with `无。`; do not invent items to fill them.
+- Never merge the two blocks, omit an empty block, or replace the sweep with a single sentence or paragraph such as “没有待答复事项；遗留提醒：……”. Even one item must stay under its own block.
+- Before sending the final reply, check that both blocks are present, every real unresolved question is classified, and every empty block explicitly says `无。`. A successful note write or verification does not satisfy this response requirement.
 
 #### Discipline
 
@@ -165,7 +218,7 @@ Merge the two groups into one list when there are only a couple of items. When n
 - Rank by cost of missing it, not by when it occurred. The thing that silently breaks something goes first.
 - Keep it to the items that matter — usually 2–8. A list of twenty is a second transcript and will not get read.
 - Name the concrete thing: the branch, the file, the option, the number. "有些配置没确认" is not actionable; "`AUTH_PASSWORD` 还是本地那份，没确认要不要改" is.
-- **If this session was compacted**, the earlier part is only visible as a summary. Say that the sweep covers what is still in context, so the user knows to check the pre-compaction record for anything critical.
+- **If this session was compacted**, use the reviewed source archive as well as the current context. Sweep before finalizing cleanup. For stages already summarized and cleaned, follow the Daily Note references in `progress.json`; do not regenerate or reappend those stages. If part of the original material cannot be recovered, name that gap and limit the completeness claim; do not silently restrict the sweep to the latest context or ask the user to reconstruct material you can retrieve.
 - Offer to log any item into a durable backlog, but only write it there when the user asks.
 
 ## Mode 2: Daily summary mode
@@ -206,7 +259,7 @@ When asked to refresh the daily summary:
 - The default item shape is one line: `事项名：结果或产出`.
 - Every work item keeps its outcome. Items past the numbered highlight limit drop to a terser bullet, but never to a titles-only list — a bare title tells a reviewer nothing about what the item achieved.
 - The script's output is a draft and you own the final block. Judge it yourself: if the ordering buries an item that actually mattered more than the ones above it, or `关键判断` ends up dominated by a single topic, save the revised block to a temporary Markdown file and apply it with `replace-summary`. Decide from the day's content, not from the script's ordering — file order reflects when entries were appended, not importance. The raw entries remain the source of truth, so a later refresh can safely regenerate it.
-- Put detailed problem / solution / evidence in the raw session entry, not in the daily summary.
+- Put detailed diagnosis and evidence in the linked implementation record. Both session entries and the daily summary stay concise.
 - Use `关键判断` only for reusable decisions, constraints, or lessons; do not copy every key point from every entry, and skip process evidence such as tests, commits, pushes, and dirty-tree handling.
 - Keep links limited to durable notes or outputs.
 - Treat the entire note as evidence; do not downgrade a section just because it was written by another AI/tool.
@@ -214,107 +267,15 @@ When asked to refresh the daily summary:
 - Keep the summary compact and high-density rather than long and chatty.
 - Avoid semicolon-heavy mega-lines. Prefer short numbered modules and short bullets.
 
-## Mode 3: Weekly summary mode
+## Mode 3: Weekly report mode
 
-Default path:
-- `weekly/YYYY/MM/YYYY-MM-DD.md` (organized by year and month)
+Read [references/weekly-report.md](references/weekly-report.md) before producing or refreshing a weekly report. Produce **two versions in one weekly note**: a chaptered detailed version that explains the function, purpose, progression and actual stage of each delivery; then a summary with the three pasteable form fields. Read the configured `weekly_style_reference` when present, or a user-specified final, to learn the user's selection and expression choices. Do not copy its historical results into a new period.
 
-The date is the **Sunday** of that reporting week.
+Inventory the user's exact period with `scripts/weekly_review.py inventory`; read the preceding plan and the relevant [project progress records](references/workstream-tracking.md). Connect related deliveries before shortening them. Select representative metrics and milestones without mixing operational counts with improvement claims, and back online/release issue totals with a verifiable deduplicated list and status breakdown. Preserve testing/production and incomplete acceptance boundaries, then perform a separate humanizing edit: use plain cross-role wording and external release version labels, surface reusable platform interfaces (such as MCP) clearly, and keep open/plan fields focused on real blockers without prescribing another team's fix before root cause is settled. The detailed version has no fixed length cap; the summary normally targets 900–1300 visible characters, with a default 1600-character ceiling. User-specified limits take precedence.
 
-### Weekly summary principle
+Save and validate with `save-weekly` and `check-weekly`. New notes use `type: weekly-report`, `report_format: dual-v1`; `print-weekly --version both` returns both versions, while `print-weekly-brief` returns only the summary fields. Preserve a supplied user final verbatim apart from format conversion, mark it `summary_status: user-final`, and put comparisons or factual questions outside the two versions. Weekly generation writes locally; publishing to Feishu requires a separate user request.
 
-A weekly report should be organized by **work item**, not by day.
-
-The correct unit is not “Tuesday” or “Wednesday.”
-The correct unit is “the import pipeline fix,” “the skill redesign,” “the database migration,” etc.
-
-If one work item spans 3 days, merge those 3 daily notes into one weekly module.
-
-### Weekly frontmatter and module structure
-
-Weekly notes should include frontmatter like:
-
-```markdown
----
-word_count: 1234
-type: weekly-summary
-week_start: 2026-03-23
-week_end: 2026-03-29
----
-```
-
-Then the body uses modules like:
-
-```markdown
-### 1. 事项名
-- 涉及日期：2026-03-17、2026-03-18、2026-03-19
-- 核心解决的问题：...
-- 关键点：...
-- 结论/产出：...
-- 相关文档：[[...]] · [[...]]
-- 相关工作项：[[文档#^块锚|工作项ID]]
-- 标签：#tag-a #tag-b
-```
-
-### Weekly ranking rule
-
-Sort weekly items by importance using these signals:
-1. number of involved days
-2. amount of structured content / subpoints
-3. visible complexity or decision weight
-
-Larger, longer-running, more complex items should appear earlier.
-
-### Weekly writing guidance
-
-- Merge same-topic work across days.
-- Avoid day-by-day流水账.
-- Avoid vague weekly overviews.
-- Name each item in a way the user can recognize later.
-- Prefer 2-5 strong modules over 12 weak fragments.
-- If a single work item appears in several daily notes, produce one merged module instead of repeating it by date.
-- When source material is sparse or uneven, still try to infer the strongest few work modules from headings, bullets, and existing summary sections.
-- Keep each module concise; the default should read like a crisp weekly review, not a transcript.
-
-### Weekly command behavior
-
-When the user says “总结上周周报” or equivalent:
-1. Generate or refresh the previous week’s Obsidian weekly note first, normally with `scripts/recap_manager.py generate-weekly-auto --mode last-week`.
-2. Read back the generated weekly note and verify it was written.
-3. If the user says a current-day daily note contains补记上周工作, or the relevant daily note explicitly marks content as belonging to last week, incorporate that material into the previous week’s weekly note before finalizing.
-4. Keep the weekly note organized by work item, not by day. If the script produces too many small modules, merge them into 2-6 stronger modules by theme and update `word_count`.
-5. Run `scripts/recap_manager.py verify-note --path <weekly-note-path> --fix` after edits, then reread the note if `fixed` is true.
-6. Produce a separate group-sendable version with `scripts/recap_manager.py print-weekly-brief --path <weekly-note-path>` and include it in the final response.
-
-### Group-sendable weekly version
-
-Produce this version after weekly note verification when requested directly, or when the user says “总结上周周报”.
-
-Default shape:
-
-```text
-上周工作：
-
-1. 项目 A 问题修复与优化
-   - 问题修复：修复问题 1、问题 2 和问题 3。
-   - 体验与性能优化：完成优化 1 和优化 2。
-   - 测试验证：完成测试环境部署和真实终端验收。
-2. 项目 B
-   - 能力发布：完成能力调整并发布新版本。
-```
-
-Writing guidance:
-- Use the project, product, or major workstream as the top-level unit. Do not turn several technical modules from the same project into separate numbered items.
-- Prefer 2-4 top-level items. Under each item, merge related work into 1-3 short category bullets such as `问题修复`、`体验与性能优化`、`测试验证`、`能力发布`; omit categories with no meaningful content.
-- Put concrete outcomes after each category. Combine closely related fixes into a short enumeration instead of narrating each implementation step.
-- Keep a single small workstream on one line when subcategories would add ceremony.
-- Emphasize outcomes and product capability changes, not commands, tests, commits, or implementation logs.
-- Preserve the weekly note’s ranking, but optimize for quick scanning in a group chat. A reader should understand the week from project names and category labels alone.
-- Treat `print-weekly-brief` output as a structured draft. If it still exposes module-level repetition, rewrite it into project-level groups before returning it.
-- Avoid this verbose shape: four consecutive numbered items all starting with the same project name.
-- The script only groups what it can prove from the title text: a repeated leading latin token (`Alpha`, `BetaTool`) or a shared CJK prefix of two or more characters (`结算`, `记忆`). Same-project modules whose titles share no prefix are yours to group — you have the week's context and the script does not, so decide the project boundaries from what the work actually was and regroup accordingly.
-- The command reports overflow as `另有 N 项…` rather than dropping it. Decide what each such line becomes: expand it into the real items when they carry weight, or fold it into the sibling categories when it does not. The only hard rule is that the work cannot disappear — a brief sent to a group chat must not quietly lose a workstream.
-- In the final reply, include the group-sendable block and briefly mention the Obsidian weekly note path.
+The older single-form and `weekly-summary` formats remain readable. Do not use `generate-weekly-auto` to overwrite reviewed reports. Explain functions in the detailed version; keep raw logs, full test matrices and source inventories in their linked evidence records.
 
 ## Mode 4: Monthly goal review mode
 
@@ -322,9 +283,11 @@ Use this mode when the user asks for a monthly review, monthly goal recap, perfo
 
 Before working, read [`references/monthly-goal-review.md`](references/monthly-goal-review.md) completely and follow its evidence, synthesis, output, writeback, and refresh rules.
 
-The script counts, the reviewer judges. Start with `scripts/recap_manager.py inventory-month --month YYYY-MM --tags … --work-item-prefixes … --keywords … --project … --out <file outside the vault>`: it reads every Daily Note of the month once, proves the coverage count, drops the generated 今日总结 blocks, splits entries into in-scope and excluded, and prints the note path under the configured `monthly_dir`. Read the excluded list first and fix the scope by rerunning, then read the `--brief` ledger end to end to form cross-day workstreams, and open the full ledger or a raw Daily Note only where a delivery or acceptance boundary is still unclear.
+Write for the reporting person's manager: rank the main deliveries, explain progress in complete connected sentences, and use concrete next steps for ongoing optimization. Keep representative metrics and their limits without repeating every workstream in multiple sections. Apply the reference's audience-focused writing process to both new reviews and full-document polishing; keep a user-requested original backup unchanged.
 
-Treat monthly review as a high-judgment synthesis, not as a larger weekly report or a mechanical script output. Two things stay separate: a private `与上月计划的对齐` section placed above the form compares last month's `下月重点动作` with what actually happened, item by item; the form's `本月目标` is synthesized from what the month actually did and never restates last month's plan. Keep code, automated tests, testing deployment, real-device acceptance, release merge, and production impact separate. A result measured after the period ends is `月后补充（YYYY-MM-DD）` and belongs to the month that measured it. When the user supplies form headings or a screenshot, reproduce those headings exactly and place the directly pasteable review content first.
+The script counts, the reviewer judges. Start with `scripts/recap_manager.py inventory-month --month YYYY-MM --tags … --work-item-prefixes … --keywords … --project … --out <file outside the vault>`: it reads every Daily Note of the month once, proves the coverage count, drops the generated 今日总结 blocks, splits entries into in-scope and excluded, and prints the note path under the configured `monthly_dir`. Read the excluded list first and fix the scope by rerunning, then read the `--brief` ledger end to end to form cross-day workstreams. Read retained key observations and follow the implementation-record links for relevant measurement series and acceptance boundaries. A short entry or absent observation field does not mean evidence is missing.
+
+Treat monthly review as a high-judgment synthesis, not as a larger weekly report or a mechanical script output. Two things stay separate: a private `与上月计划的对齐` section placed after the main report by default compares last month's `下月重点动作` with what actually happened, item by item; the form's `本月目标` is synthesized from what the month actually did and never restates last month's plan. Keep code, automated tests, testing deployment, real-device acceptance, release merge, and production impact separate. A new result measured after the period ends is `月后补充（YYYY-MM-DD）`; later retrieval of a historical window remains retrospective evidence of that window, as defined in the observation contract. When the user supplies form headings or a screenshot, reproduce those headings exactly and place the directly pasteable review content first.
 
 Do not modify source Daily Notes while generating a monthly review. After writing, run `scripts/recap_manager.py verify-note --path <monthly-note-path> --fix`, which for `type: monthly-goal-review` also checks the five form headings, reports whether the alignment section exists, recounts `source_daily_notes` from the vault, rejects `AI_SUMMARY` markers, and lists every date later than `period_end`; then reread the saved note. When refreshing an existing review, follow the consistency sweep in the reference instead of regenerating.
 
@@ -350,7 +313,7 @@ Tags are optional but useful.
 
 ## Safe rewrite rule
 
-Generated daily and weekly summary sections should be wrapped with markers so they can be replaced safely. Monthly goal reviews follow Mode 4's human-review rules and must not wrap the whole note in these markers.
+Generated daily summaries and legacy `weekly-summary` modules use markers for safe replacement. Reviewed `weekly-report` forms and monthly goal reviews must not contain these markers; update them with their guarded write/review workflows.
 
 ```markdown
 <!-- AI_SUMMARY_START -->
@@ -389,6 +352,8 @@ python scripts/recap_manager.py append-entry \
   --tags "jwt,auth,线上排障"
 ```
 
+For a useful additional metric, add `--observation "关键指标及值/单位；必要的环境、时间、样本与限制"`. Link the exact measurements and verification conditions once through `--links`. Supplied observations survive weekly and monthly synthesis without clipping; select concise content before invoking the command.
+
 Manually drain any entries left pending after an interrupted process:
 
 ```bash
@@ -409,11 +374,23 @@ python scripts/recap_manager.py replace-summary \
   --file /tmp/recap-summary-block.md
 ```
 
-Generate a weekly report:
+When the user asks to shorten or revise existing daily entries, prepare the complete revised note outside the vault, retaining all work items and necessary metrics/boundaries. Verify detailed evidence in the linked records first. Apply it through the shared lock with the SHA-256 of the note you read:
 
 ```bash
-python scripts/recap_manager.py generate-weekly-auto --mode last-week
+python scripts/recap_manager.py replace-daily \
+  --date 2026-03-25 --file /tmp/revised-daily.md \
+  --expected-sha256 <sha256-of-original-note>
 ```
+
+The command saves an exact backup outside the vault and refuses a stale rewrite if another writer changed the note. On a mismatch, reread and incorporate the new content; do not merely substitute the new hash. Ordinary summary refreshes still use `replace-summary`.
+
+Inventory the exact reporting period before writing the new weekly form:
+
+```bash
+python3 scripts/weekly_review.py inventory --start 2026-11-08 --end 2026-11-15 --out <session-cache>/week.json
+```
+
+Use `save-weekly` and `check-weekly` as described in [weekly-report.md](references/weekly-report.md). `generate-weekly-auto` is only the legacy module-report generator.
 
 Verify a saved note and fix `word_count` if needed:
 
@@ -446,16 +423,17 @@ Use these indexes as browsing/review surfaces inside Obsidian. Do not treat them
 
 - Do not invent documents or wikilinks.
 - Do not invent work-item IDs or targets. Pass complete `[[document#^lowercase-block-id|WORK-ITEM-ID]]` links when proven; pass a bare ID when the target is unknown.
-- All Daily Note content writes must go through `append-entry`, `refresh-daily-auto`, or `replace-summary`. Do not use Obsidian CLI `append`/`create`, direct filesystem edits, or an editor tool to modify a Daily Note; bypassing the queue and shared lock breaks concurrent-write safety.
+- All Daily Note content writes must go through `append-entry`, `refresh-daily-auto`, `replace-summary`, or user-requested `replace-daily`. Do not use Obsidian CLI `append`/`create`, direct filesystem edits, or an editor tool to modify a Daily Note; bypassing the queue and shared lock breaks concurrent-write safety.
 - Prefer documents explicitly connected to the current work item; do not sweep unrelated paths from the whole note into “相关文档”.
 - Do not blindly append a second stale summary if the user asked for refresh/regeneration.
 - Do not reduce weekly review into a chronological diary.
 - If source notes are weak, still try to infer stable work modules from headings and structured bullets.
 - Read the target note before summarizing. Other agents and sessions append to the same daily note, so it may already contain entries for today — check for an existing entry covering the same work instead of adding a near-duplicate, and give the entry a title that distinguishes it from similarly-named work already there.
 - When a session spans past midnight, file each work item under the date it actually happened rather than forcing everything into today's note. Creating the earlier date's note is correct and keeps weekly synthesis accurate.
-- Never end a session recap without the session sweep, and never pad the sweep to look thorough. Both failures cost the user the same thing: a list they stop trusting. One line saying there are no open items is a valid result.
-- Entry fields have character budgets (结果 120、问题 132、处理 140、要点 140，要点 also renders at most 2 atomic points). `append-entry` **refuses over-long input and writes nothing**, printing which flag overflowed by how much and what would have been cut. Shorten that field and rerun — do not reach for `--allow-truncate`, which exists only for callers that genuinely want the old clipping behaviour. There is no command that rewrites an entry after it lands, so the check before the write is the only chance to get it right.
+- Never end a session recap without both required sweep blocks, **需要我答复** and **只是提醒看一眼**. Keep empty blocks with `无。`, never compress the sweep into one sentence, and never invent items to fill it.
+- Entry fields have character budgets (结果 120、问题 132、处理 140、要点 140、进展 160，要点 also renders at most 2 atomic points). `append-entry` **refuses over-long input and writes nothing**, printing which flag overflowed by how much and what would have been cut. Shorten that field and rerun — do not reach for `--allow-truncate`, which exists only for callers that genuinely want the old clipping behaviour. Do not move overflow into `观测`; put detailed evidence in the linked record.
 - After every write, reread the saved file and confirm the fields are complete sentences.
+- Preserve material evidence in the linked implementation record, including negative results and exact measurement conditions. Remove duplication and incidental detail from the Daily Note; never shorten a claim by deleting its meaningful acceptance boundary. Reread the note for quick comprehension as well as correct numbers and links.
 
 ## Success bar
 
@@ -463,6 +441,7 @@ A good result lets the user quickly review:
 - what the major work items were
 - what each item actually solved
 - why it mattered
+- what measured or reported states changed, under which conditions, and which baselines remain usable for later comparisons
 - what durable outputs or notes exist
 - which tags or themes recur across the day or week
 
