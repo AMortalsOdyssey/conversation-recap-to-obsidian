@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 from typing import List, Dict, Any
@@ -24,8 +25,13 @@ DEFAULTS = {
     "daily_dir": "Memory/daily",
     "weekly_dir": "Memory/weekly",
     "monthly_dir": "Memory/monthly",
+    "annual_dir": "Memory/年度总结",
     "monthly_note_suffix": "个人目标月度Review",
     "index_dir": "Memory/index",
+    "workstream_dir": "Memory/workstreams",
+    "active_workstream_subdir": "",
+    "archived_workstream_subdir": "",
+    "event_shard_dir": "",
     "queue_db": "",
 }
 START = "<!-- AI_SUMMARY_START -->"
@@ -50,7 +56,12 @@ def load_config(cli_args: argparse.Namespace) -> Dict[str, Any]:
                 config.update({k: v for k, v in file_cfg.items() if v not in (None, '')})
         except Exception:
             pass
-    for key in ('obsidian_bin', 'vault', 'vault_path', 'daily_dir', 'weekly_dir', 'monthly_dir', 'index_dir', 'queue_db'):
+    for key in (
+        'obsidian_bin', 'vault', 'vault_path', 'daily_dir', 'weekly_dir',
+        'monthly_dir', 'annual_dir', 'index_dir', 'workstream_dir',
+        'active_workstream_subdir', 'archived_workstream_subdir',
+        'event_shard_dir', 'queue_db',
+    ):
         val = getattr(cli_args, key, None)
         if val:
             config[key] = val
@@ -153,14 +164,53 @@ def lock_file_path(config: Dict[str, Any], path: str) -> Path:
 
 
 @contextmanager
-def note_lock(config: Dict[str, Any], path: str):
+def note_lock(config: Dict[str, Any], path: str, timeout: float = 30.0):
     lock_path = lock_file_path(config, path)
-    with open(lock_path, "w") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    with open(lock_path, "a+") as lock_file:
+        delay = 0.01
+        while True:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'timed out waiting for note lock on {path} after {timeout:.1f}s')
+                time.sleep(delay)
+                delay = min(0.15, delay * 1.5)
         try:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def multi_note_lock(config: Dict[str, Any], paths: List[str], timeout: float = 30.0):
+    """Acquire multiple note locks in strict lexicographical order to prevent deadlocks."""
+    unique_sorted = sorted({p for p in paths if p})
+    with ExitStack() as stack:
+        for p in unique_sorted:
+            stack.enter_context(note_lock(config, p, timeout=timeout))
+        yield
+
+
+def atomic_write_text(fs_path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via same-directory temp file + fsync + os.replace."""
+    fs_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = (fs_path.stat().st_mode & 0o777) if fs_path.exists() else 0o600
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=fs_path.parent, prefix='.recap-', delete=False) as handle:
+            temp_path = Path(handle.name)
+            os.fchmod(handle.fileno(), mode)
+            handle.write(content.encode('utf-8'))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, fs_path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def is_error_output(text: str) -> bool:
@@ -222,8 +272,7 @@ def read_note(config: Dict[str, Any], path: str) -> str:
 def create_or_overwrite_note(config: Dict[str, Any], path: str, content: str) -> None:
     fs_path = note_fs_path(config, path)
     if fs_path is not None:
-        fs_path.parent.mkdir(parents=True, exist_ok=True)
-        fs_path.write_text(content, encoding='utf-8')
+        atomic_write_text(fs_path, content)
         return
     if has_obsidian_cli(config):
         try:
@@ -233,8 +282,7 @@ def create_or_overwrite_note(config: Dict[str, Any], path: str, content: str) ->
             if fs_path is None:
                 raise
     if fs_path is not None:
-        fs_path.parent.mkdir(parents=True, exist_ok=True)
-        fs_path.write_text(content, encoding='utf-8')
+        atomic_write_text(fs_path, content)
         return
     raise RuntimeError(f"obsidian CLI unavailable and vault path is unresolved for {path}")
 
@@ -252,8 +300,7 @@ def write_note_direct(config: Dict[str, Any], path: str, content: str) -> None:
     fs_path = note_fs_path(config, path)
     if fs_path is None:
         raise RuntimeError(f"vault path is unresolved for direct write: {path}")
-    fs_path.parent.mkdir(parents=True, exist_ok=True)
-    fs_path.write_text(content, encoding='utf-8')
+    atomic_write_text(fs_path, content)
 
 
 def append_note(config: Dict[str, Any], path: str, content: str) -> None:
@@ -473,6 +520,8 @@ def base_index_path(config: Dict[str, Any], kind: str) -> str:
         return f"{base}/Weekly Reports.base"
     if kind == 'monthly':
         return f"{base}/Monthly Reviews.base"
+    if kind == 'workstreams':
+        return f"{base}/Long-Line Workstreams.base"
     raise ValueError(f"unknown base kind: {kind}")
 
 
@@ -481,7 +530,10 @@ def extract_wikilinks(text: str) -> List[str]:
 
 
 def parse_tags_text(text: str) -> List[str]:
-    tags = re.findall(r'#([A-Za-z0-9_/\-\u4e00-\u9fff]+)', text)
+    # Only extract real Obsidian tags at start-of-line or after whitespace/punctuation,
+    # never matching URL/wikilink fragments (#anchor, #^block-id) or pure-numeric / digit-leading
+    # pipeline/PR references (#102030, #227, #544部署成功).
+    tags = re.findall(r'(?:^|(?<=[\s,，;；(（]))#([A-Za-z\u4e00-\u9fff][A-Za-z0-9_/\-\u4e00-\u9fff]*)', text, re.M)
     return uniq_keep_order(tags)
 
 
@@ -557,6 +609,7 @@ def parse_structured_fields(body: str) -> Dict[str, str]:
         '观测': 'observations',
         '进展': 'progress',
         '项目进展': 'tracking',
+        '类型': 'track',
     }
     out = {v: '' for v in labels.values()}
     for line in body.splitlines():
@@ -760,11 +813,16 @@ def build_daily_summary_from_note(note_text: str) -> str:
     work_items, key_points, links, tags, referenced_work_items = [], [], [], [], []
     for s in sections:
         f = parse_structured_fields(s['body'])
+        track_raw = f.get('track', '').strip()
+        is_long = ('长线' in track_raw) or bool(f.get('tracking', '').strip())
         work_items.append({
             'title': s['title'],
             'problem': f['problem'],
             'solution': f['solution'],
             'conclusion': f['conclusion'],
+            'progress': f.get('progress', ''),
+            'tracking': f.get('tracking', ''),
+            'is_long': is_long,
         })
         if f['key_points']:
             key_points.extend(split_atomic_points(f['key_points']))
@@ -789,20 +847,32 @@ def build_daily_summary_from_note(note_text: str) -> str:
         )
 
     tags.extend(derive_tags_from_title(' '.join(item['title'] for item in work_items)))
-    # Every work item keeps its outcome. The old shape kept 5 items and collapsed the
-    # rest into a titles-only "其余事项" blob, so on a busy day a genuinely major item
-    # (e.g. a P0 that bricked sessions) was reduced to a bare noun phrase with no
-    # result — the one thing a daily review needs. Overflow items now get their own
-    # line with a shorter outcome, which keeps the section scannable without hiding
-    # what any of them actually achieved.
-    summary_items = work_items[:DAILY_SUMMARY_HIGHLIGHT_LIMIT]
+    long_items = [item for item in work_items if item['is_long']]
+    short_items = [item for item in work_items if not item['is_long']]
     lines = ['## 今日总结', '', '### 今日重点']
-    for idx, item in enumerate(summary_items, 1):
-        result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
-        lines.append(f'{idx}. **{item["title"]}**：{shorten_text(result, 84)}')
-    for item in work_items[len(summary_items):]:
-        result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
-        lines.append(f'- **{item["title"]}**：{shorten_text(result, 56)}')
+    if long_items and short_items:
+        lines.extend(['', '#### 长线主线推进'])
+        for idx, item in enumerate(long_items[:DAILY_SUMMARY_HIGHLIGHT_LIMIT], 1):
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'{idx}. **{item["title"]}**：{shorten_text(result, 84)}')
+        for item in long_items[DAILY_SUMMARY_HIGHLIGHT_LIMIT:]:
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'- **{item["title"]}**：{shorten_text(result, 56)}')
+        lines.extend(['', '#### 短线交付与线上排障'])
+        for idx, item in enumerate(short_items[:DAILY_SUMMARY_HIGHLIGHT_LIMIT], 1):
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'{idx}. **{item["title"]}**：{shorten_text(result, 84)}')
+        for item in short_items[DAILY_SUMMARY_HIGHLIGHT_LIMIT:]:
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'- **{item["title"]}**：{shorten_text(result, 56)}')
+    else:
+        summary_items = work_items[:DAILY_SUMMARY_HIGHLIGHT_LIMIT]
+        for idx, item in enumerate(summary_items, 1):
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'{idx}. **{item["title"]}**：{shorten_text(result, 84)}')
+        for item in work_items[len(summary_items):]:
+            result = item['conclusion'] or item['solution'] or item['problem'] or '已记录该事项。'
+            lines.append(f'- **{item["title"]}**：{shorten_text(result, 56)}')
 
     strong_decisions = [point for point in uniq_keep_order(key_points) if not is_low_value_decision(point)]
     decisions = (strong_decisions or uniq_keep_order(key_points))[:3]
@@ -1191,7 +1261,7 @@ MAX_BRIEF_SUBITEMS = 4
 def weekly_brief_prefix(title: str) -> str:
     """Return the project token a module title starts with, or '' if there is none.
 
-    Only a leading latin token counts here (Alpha, BetaTool). CJK project names have
+    Only a leading latin token counts here (Alpha, Beta). CJK project names have
     no whitespace to split on, so they are handled by
     weekly_brief_shared_cjk_prefixes across the whole module set instead.
     """
@@ -1212,7 +1282,7 @@ def weekly_brief_shared_cjk_prefixes(titles: List[str]) -> List[str]:
     items all starting with the same words — exactly the repetition the group-sendable
     brief exists to avoid. Requires at least MIN_CJK_BRIEF_PREFIX characters and a
     non-empty remainder for every member, so a one-character coincidence cannot merge
-    unrelated work. Longer prefixes win, keeping 「结算详情」 tighter than 「结算」 when
+    unrelated work. Longer prefixes win, keeping 「结算对账」 tighter than 「结算」 when
     both apply.
     """
     candidates: Dict[str, int] = {}
@@ -1376,6 +1446,91 @@ views:
       property: period_start
       direction: DESC
 """
+    if kind == 'workstreams':
+        return """filters:
+  and:
+    - 'type == "workstream-dossier"'
+    - 'file.ext == "md"'
+
+properties:
+  project:
+    displayName: Project
+  workstream:
+    displayName: Workstream
+  lifecycle:
+    displayName: Lifecycle
+  kind:
+    displayName: Kind
+  status:
+    displayName: Status
+  current_stage:
+    displayName: "Current Stage"
+  active_quarters:
+    displayName: Quarters
+  active_weeks:
+    displayName: "Active Weeks"
+  milestone_count:
+    displayName: Milestones
+  metric_count:
+    displayName: Metrics
+  event_count:
+    displayName: Events
+  last_occurred:
+    displayName: "Last Advance"
+  word_count:
+    displayName: "Body Characters"
+
+views:
+  - type: table
+    name: "进行中长线（Active）"
+    filters:
+      and:
+        - 'lifecycle == "active"'
+    limit: 60
+    order:
+      - file.name
+      - project
+      - current_stage
+      - status
+      - active_weeks
+      - milestone_count
+      - metric_count
+      - last_occurred
+    groupBy:
+      property: project
+      direction: ASC
+  - type: table
+    name: "已收官与归档（Archived）"
+    filters:
+      and:
+        - 'lifecycle != "active"'
+    limit: 60
+    order:
+      - file.name
+      - project
+      - lifecycle
+      - status
+      - active_quarters
+      - milestone_count
+      - metric_count
+      - last_occurred
+  - type: table
+    name: "全周期里程碑与量化成效（年报视图）"
+    limit: 100
+    order:
+      - file.name
+      - project
+      - lifecycle
+      - active_quarters
+      - active_weeks
+      - milestone_count
+      - metric_count
+      - event_count
+      - last_occurred
+    groupBy:
+      property: lifecycle
+      direction: ASC
+"""
     raise ValueError(f"unknown base kind: {kind}")
 
 
@@ -1411,6 +1566,10 @@ def build_entry_block(args) -> str:
         lines.append(f'- **进展**: {squash_spaces(args.progress)}')
     if getattr(args, 'tracking', ''):
         lines.append(f'- **项目进展**: {squash_spaces(args.tracking)}')
+    track = squash_spaces(getattr(args, 'track', '') or '')
+    if track:
+        track_label = '长线主线' if track in ('长线', '长线主线', 'long') else ('短线事项' if track in ('短线', '短线事项', 'short') else track)
+        lines.append(f'- **类型**: {track_label}')
     if work_items:
         lines.append(f'- **工作项**: {render_work_items_line(work_items, limit=3)}')
     lines.extend([
@@ -1424,13 +1583,18 @@ def build_entry_block(args) -> str:
 # when the work happened, not from when someone got around to summarizing it.
 CLAUDE_SESSION_ROOT = Path.home() / '.claude' / 'projects'
 CODEX_SESSION_ROOT = Path.home() / '.codex' / 'sessions'
-# Synthetic user turns both CLIs inject (system reminders, slash-command echoes,
+ANTIGRAVITY_SESSION_ROOTS = (
+    Path.home() / '.gemini' / 'antigravity' / 'brain',
+    Path.home() / '.gemini' / 'antigravity-cli' / 'brain',
+    Path.home() / '.gemini' / 'antigravity-ide' / 'brain',
+)
+# Synthetic user turns CLIs inject (system reminders, slash-command echoes,
 # plugin banners). They carry the summarize request's clock, never the work's.
 SYNTHETIC_TURN_PREFIXES = ('<', '/', '#', 'Caveat:', '<recommended_plugins>')
 
 
 def find_session_transcript(session_id: str) -> Path | None:
-    """Locate the transcript for a Claude session id or a Codex thread id."""
+    """Locate the transcript for a Claude session id, Codex thread id, or Antigravity conversation id."""
     session_id = (session_id or '').strip()
     if not session_id:
         return None
@@ -1440,6 +1604,12 @@ def find_session_transcript(session_id: str) -> Path | None:
     codex = sorted(CODEX_SESSION_ROOT.glob(f'**/rollout-*-{session_id}.jsonl'))
     if codex:
         return codex[0]
+    for root in ANTIGRAVITY_SESSION_ROOTS:
+        logs_dir = root / session_id / '.system_generated' / 'logs'
+        for name in ('transcript_full.jsonl', 'transcript.jsonl'):
+            candidate = logs_dir / name
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -1463,11 +1633,15 @@ def transcript_user_turn_timestamps(path: Path) -> List[str]:
                 record = json.loads(line)
             except (ValueError, TypeError):
                 continue
-            stamp = record.get('timestamp')
+            stamp = record.get('timestamp') or record.get('created_at')
             if not stamp:
                 continue
             text = ''
-            if record.get('type') == 'user':
+            if record.get('type') == 'USER_INPUT':
+                raw_content = str(record.get('content') or '')
+                m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', raw_content, re.S)
+                text = m.group(1).strip() if m else raw_content.strip()
+            elif record.get('type') == 'user':
                 message = record.get('message')
                 if isinstance(message, dict) and isinstance(message.get('content'), str):
                     text = message['content']
@@ -1563,6 +1737,7 @@ def entry_payload_from_args(args) -> Dict[str, str]:
         'observations': normalize_observations(getattr(args, 'observations', '')),
         'progress': squash_spaces(getattr(args, 'progress', '') or ''),
         'tracking': squash_spaces(getattr(args, 'tracking', '') or ''),
+        'track': squash_spaces(getattr(args, 'track', '') or ''),
     }
 
 
@@ -1591,8 +1766,23 @@ def queue_entry_result(config: Dict[str, Any], entry_id: int) -> tuple[str, str 
     return str(row[0]), row[1]
 
 
+def _entry_content_fingerprint(title: str, conclusion: str, solution: str) -> str:
+    norm = lambda s: re.sub(r'\s+', '', (s or '').strip()).lower()
+    raw = f'{norm(title)}\0{norm(conclusion)}\0{norm(solution)}'
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:20]
+
+
+def _existing_entry_fingerprints(note_text: str) -> set[str]:
+    fps: set[str] = set()
+    for sec in extract_sections(note_text):
+        fields = parse_structured_fields(sec['body'])
+        fps.add(_entry_content_fingerprint(sec['title'], fields.get('conclusion', ''), fields.get('solution', '')))
+    return fps
+
+
 def flush_pending(config: Dict[str, Any]) -> Dict[str, int]:
     flushed = 0
+    deduped = 0
     failed = 0
     conn = queue_connect(config)
     try:
@@ -1610,7 +1800,8 @@ def flush_pending(config: Dict[str, Any]) -> Dict[str, int]:
             for entry_id, date_text, payload_text in rows:
                 grouped.setdefault(str(date_text), []).append((int(entry_id), str(payload_text)))
 
-            for date_text, queued_entries in grouped.items():
+            for date_text in sorted(grouped.keys()):
+                queued_entries = grouped[date_text]
                 ids = [entry_id for entry_id, _ in queued_entries]
                 placeholders = ','.join('?' for _ in ids)
                 try:
@@ -1622,15 +1813,28 @@ def flush_pending(config: Dict[str, Any]) -> Dict[str, int]:
                         except FileNotFoundError:
                             existing = ''
                         updated = normalize_daily_note(existing, date)
+                        seen_fps = _existing_entry_fingerprints(updated)
+                        inserted_any = False
                         for _, payload_text in queued_entries:
                             payload = json.loads(payload_text)
+                            fp = _entry_content_fingerprint(
+                                payload.get('title', ''),
+                                payload.get('conclusion', ''),
+                                payload.get('solution', ''),
+                            )
+                            if fp in seen_fps:
+                                deduped += 1
+                                continue
+                            seen_fps.add(fp)
                             updated = insert_before_summary_block(
                                 updated,
                                 build_entry_block(argparse.Namespace(**payload)),
                             )
-                        summary = build_daily_summary_from_note(updated)
-                        updated = replace_summary_block(updated, summary)
-                        write_note_direct(config, path, normalize_daily_note(updated, date))
+                            inserted_any = True
+                        if inserted_any or not existing:
+                            summary = build_daily_summary_from_note(updated)
+                            updated = replace_summary_block(updated, summary)
+                            write_note_direct(config, path, normalize_daily_note(updated, date))
                     conn.execute(
                         f"UPDATE entry_queue SET status = 'done', error = NULL WHERE id IN ({placeholders})",
                         ids,
@@ -1655,7 +1859,27 @@ def flush_pending(config: Dict[str, Any]) -> Dict[str, int]:
                 "SELECT COUNT(*) FROM entry_queue WHERE status = 'pending'"
             ).fetchone()[0]
         )
-    return {'flushed': flushed, 'failed': failed, 'remaining': remaining}
+    result = {'flushed': flushed, 'failed': failed, 'remaining': remaining}
+    if deduped:
+        result['deduped'] = deduped
+    return result
+
+
+def validate_vault_links(raw_links: str) -> List[str]:
+    """Reject external filesystem / URL paths passed to --links so Obsidian never gets broken wikilinks."""
+    problems: List[str] = []
+    for raw in (raw_links or '').split(','):
+        item = raw.strip()
+        if not item:
+            continue
+        inner = item[2:-2].strip() if item.startswith('[[') and item.endswith(']]') else item
+        target = inner.split('|', 1)[0].strip()
+        if target.startswith(('/', '~/', 'file://', 'http://', 'https://')) or re.match(r'^[A-Za-z]:[\\/]', target):
+            problems.append(
+                f'文档链接（--links）只接受 Obsidian vault 内相对路径，不能传库外路径或网址：「{item}」。'
+                '库外路径请写成正文纯文本，不要走 --links。'
+            )
+    return problems
 
 
 def cmd_append_entry(args):
@@ -1665,6 +1889,9 @@ def cmd_append_entry(args):
     warn_entry_date_source(source, date, (getattr(args, 'cli_session', '') or '').strip())
     path = daily_path(config, date)
     payload = entry_payload_from_args(args)
+    bad_links = validate_vault_links(payload.get('links', ''))
+    if bad_links:
+        raise EntryTooLongError('文档链接校验失败，没有写入任何内容：\n  - ' + '\n  - '.join(bad_links))
     session_review = getattr(args, 'session_review', '')
     if session_review:
         # Mode 1 can carry verified source coverage without putting private
@@ -1794,7 +2021,11 @@ def cmd_replace_summary(args):
     config = load_config(args)
     date = parse_date(args.date)
     path = daily_path(config, date)
-    block = Path(args.file).expanduser().read_text()
+    block = Path(args.file).expanduser().read_text(encoding='utf-8')
+    if not block.strip():
+        raise ValueError('replacement summary block is empty; refusing to wipe existing 今日总结')
+    if not re.search(r'^##\s+今日总结\s*$', block, re.M):
+        raise ValueError('replacement summary block must contain a "## 今日总结" heading')
     if START in block or END in block:
         raise ValueError('replacement block must omit AI_SUMMARY markers')
     with note_lock(config, path):
@@ -1980,7 +2211,7 @@ def cmd_inventory_month(args):
 
 def cmd_ensure_index_base(args):
     config = load_config(args)
-    kinds = ['daily', 'weekly', 'monthly'] if args.kind == 'all' else [args.kind]
+    kinds = ['daily', 'weekly', 'monthly', 'workstreams'] if args.kind == 'all' else [args.kind]
     written = []
     for kind in kinds:
         path = base_index_path(config, kind)
@@ -2032,6 +2263,7 @@ def main():
     a.add_argument('--key-points', required=True)
     a.add_argument('--progress', default='', help='Optional cross-day relationship, stage advance and remaining dependency; avoid repeating the result.')
     a.add_argument('--tracking', default='', help='Verified wikilink to the dated project-progress event; kept in later weekly/monthly inventories.')
+    a.add_argument('--track', choices=['', '长线', '短线'], default='', help='Optional dual-track marker: 长线 (long-line multi-week workstream) or 短线 (same-day standalone/ops task).')
     a.add_argument('--observation', dest='observations', action='append', default=[],
                    help='Concise additional metric/finding with necessary scope and limits; '
                         'link detailed evidence through --links. Supplied text is not clipped.')
@@ -2094,8 +2326,8 @@ def main():
     im = sub.add_parser('inventory-month', help='Read every daily note of one month once and print a private evidence ledger for a monthly review.')
     add_common_args(im)
     im.add_argument('--month', required=True, help='Reporting month as YYYY-MM.')
-    im.add_argument('--tags', default='', help='Comma-separated tags that put an entry in scope, e.g. alpha,coresvc.')
-    im.add_argument('--work-item-prefixes', default='', help='Comma-separated work-item domain prefixes that put an entry in scope, e.g. PROJ,PLAT.')
+    im.add_argument('--tags', default='', help='Comma-separated tags that put an entry in scope, e.g. app,backend.')
+    im.add_argument('--work-item-prefixes', default='', help='Comma-separated work-item domain prefixes that put an entry in scope, e.g. CORE,PLAT.')
     im.add_argument('--keywords', default='', help='Comma-separated title keywords that put an entry in scope.')
     im.add_argument('--project', default='', help='Project name used only to suggest the monthly note path.')
     im.add_argument('--format', choices=['markdown', 'json'], default='markdown')
@@ -2109,9 +2341,9 @@ def main():
     v.add_argument('--fix', action='store_true')
     v.set_defaults(func=cmd_verify_note)
 
-    ib = sub.add_parser('ensure-index-base', help='Create or refresh Obsidian Bases index files for daily and weekly notes.')
+    ib = sub.add_parser('ensure-index-base', help='Create or refresh Obsidian Bases index files for daily, weekly, monthly and long-line workstream notes.')
     add_common_args(ib)
-    ib.add_argument('--kind', choices=['daily', 'weekly', 'monthly', 'all'], default='all')
+    ib.add_argument('--kind', choices=['daily', 'weekly', 'monthly', 'workstreams', 'all'], default='all')
     ib.set_defaults(func=cmd_ensure_index_base)
 
     args = ap.parse_args()

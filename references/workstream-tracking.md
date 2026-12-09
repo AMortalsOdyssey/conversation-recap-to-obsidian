@@ -9,6 +9,35 @@
 3. Daily Note 用原有 `--progress` 简写“承接什么 → 本次到哪 → 下一步”，通过 `--tracking "[[台账#^progress-…|重点项目 · 项目名]]"` 链到已保存的本条记录；`--links` 保留原实施证据。详细数据只存原证据，台账留代表性数据和精确出处。
 4. 先完成 Daily Note 与台账的写入和语义回读，再执行 `finalize-session`。台账失败时保留待补记录及来源，报告缺口，不清理尚未持久保存的证据。
 
+## 同步后的长线活页体系 3.0（按主线分片事件 + 动态晋升 + 周/月/年全周期复用）
+
+单一扁平台账膨胀到 1 MB+ 后既无法直读，也会在多会话并行 recap 时形成单文件锁竞争瓶颈。因此升级为「**历史扁平台账冻结只读 + 新事件按主线分片存储 + 进行中/已收官活页总档分层 + 动态短升长晋升**」架构：
+
+### 目录组织标准
+
+```text
+<项目>/周报与项目进展/
+├── 00_长线项目全景与关联地图.md       # 一页全景：进行中长线 + 已收官长线 + 耦合图 + 候选晋升短线（人机首步入口）
+├── 进行中/<主线>.md                  # 当前活跃长线活页总档（含目标、量化成效总表、里程碑、按月/周推进与取舍）
+├── 已收官/<主线>.md                  # 已结项或暂缓长线（退出日常视野，月报与年度总结仍可一键聚合）
+├── 事件分片/<主线>.md                # 按主线隔离的新事件分片日志（并发写不同主线零锁竞争）
+└── 20261116_01_<项目>项目进展台账.md  # 冻结的历史只读事件归档（保活历史 Daily Note ^progress 锚点，不再追加）
+```
+
+周期总结目录：`Memory/daily/YYYY/MM/`（日轨）· `Memory/weekly/YYYY/MM/`（周轨）· `Memory/月度目标复盘/YYYY/`（月轨）· `Memory/年度总结/YYYY/`（年轨）· `Memory/index/*.base`（动态看板）。
+
+1. **记什么（三刀录用标准）**：
+   - ✅ **必记**：状态跃迁（调研定案/方案拍板/代码合入/测试验收/正式上线/线上观测）、认知翻转与根因真相、关键架构取舍（为什么做 X、为什么不做 Y）、可比指标变化与有意义的负例、影响后续决策的边界与未闭环卡点。
+   - ❌ **不记**：纯过程噪音（改 lint、git 重试、无异常的例行巡检），除非它暴露了真实缺陷或改变了工程规则。
+2. **动态短升长与生命周期管理（允许灵活调整）**：
+   - **纯短线事项**：当日闭环、无跨周延续，只写 Daily Note（`--track 短线`），不新建长线档案。
+   - **挂接型短线节点**：偶发小需求/排障实为某条长线的具体节点，写 Daily Note（`--track 短线`）+ `record-progress` 写 1 条 `kind: "专项任务"`，通过 `related_workstreams: [{"workstream": "<所属长线>", "relation": "feeds_node", "note": "..."}]` 挂接过去。
+   - **短线动态晋升为长线（规则 + Agent 灵活判断）**：每次 recap 均可检查 `weekly_review.py check-promotions` 或由 Agent 根据业务战略主动判断——只要某短线出现**跨 ≥2 个工作日/会话延续**、**多阶段跃迁**、**明确里程碑**、**与其他长线产生耦合**或**演变为持续指标迭代主线**，即直接执行 `promote-workstream` 将其晋升为长线主线（自动在 `进行中/` 建活页总档、回填近期日报历史到 `事件分片/`，并更新全景图与 Bases）。
+   - **长线阶段收官 / 恢复**：版本或阶段性项目结项后执行 `archive-workstream`（移入 `已收官/`，保留全部里程碑与量化成效供月报和年报直取）；若后续重启，执行 `reopen-workstream` 无损移回 `进行中/`。
+3. **多会话并行 / 并发的稳定性与质量双重保障**：
+   - **稳定性**：`recap_manager.py` 全量写盘升级为 `tempfile + fsync + os.replace` 原子写；`note_lock` 支持有限超时退避重试；多文件操作使用按字典序加锁的 `multi_note_lock` 彻底消除死锁；`record-progress` 默认按主线写入 `事件分片/<主线>.md`，并行总结不同主线**完全零锁竞争**；`flush_pending` 在锁内基于内容指纹自动幂等去重，杜绝并发重试重复入账。
+   - **质量保障**：`supersedes` 跨分片与冻结历史归档自动校验（绝不静默篡改旧事实）；每次大批量写入后可跑 `verify-vault-health` 一键巡检重复键、UTF-8 完整性、生成区块标记平衡、`word_count` 一致性与目录重复档案。
+
 ## 事件字段
 
 `record-progress` 接收一个事件或事件数组的 JSON 文件。常用字段如下：
@@ -17,14 +46,21 @@
 {
   "key": "existing-source-2026-11-15-test-acceptance",
   "project": "Example",
-  "workstream": "推荐系统",
+  "workstream": "AB 实验平台",
   "kind": "重点项目",
   "occurred_on": "2026-11-15",
-  "stage": "测试验收",
-  "environment": "北京测试；客户端 2.1.6",
-  "state": "待验证",
-  "result": "个性化推荐已在测试启用，30 组检查中 24 组通过。",
-  "previous": "承接上次增量索引测试部署；与业务实体准入是前置依赖关系。",
+  "stage": "正式上线",
+  "environment": "新加坡正式",
+  "state": "推进中",
+  "milestone": "可选；跨周/跨月里程碑一句话描述",
+  "horizon": "week",
+  "result": "嵌套报表内存降 99%+ 且期中假阳性率压至 5.38%。",
+  "previous": "承接 12/07 离线 AA 校验与 25/75 三层正交上线。",
+  "evolution": "可选；从什么现象/事故出发，经历什么认知翻转到达本版方案。",
+  "tradeoffs": "可选；为什么选当前方案、为什么否定或暂缓备选方案及适用边界。",
+  "related_workstreams": [
+    {"workstream": "推荐系统", "relation": "enables", "note": "版本切片与防 OOM 直接解锁推荐 2.2.0 实盘归因"}
+  ],
   "work_items": [],
   "metrics": [
     {"name": "完整通过检查", "value": "24/30", "unit": "组", "definition": "原检查清单，部分通过单列", "window": "2026-11-15", "sample": "30 组", "baseline": "11/30", "comparability": "可比"}
@@ -41,16 +77,37 @@
 - `occurred_on` 是事实发生日；命令单独记录 `recorded_on`。补记旧事实保留旧日期，不抬高本周产出。
 - `stage` 可为调研完成、方案完成、本地实现、代码合入、测试部署、测试验收、正式上线、正式验收、生产观测或故障排查。`state` 描述**该范围**是否已完成、推进中、待验证、待条件或已搁置，不代表整个项目。
 - `previous` 仅写有来源的承接、前置、替代关系。没有就省略，不能因为标题相似强行串联。
+- `evolution` 与 `tradeoffs` 为可选字符串字段：当本阶段包含多轮架构演进、认知翻转或关键方案取舍时填写，记录“怎么走到终版”与“为什么不做备选方案”，供后续周报详细版直接还原思考脉络，不破坏既有台账记录。
 - 指标保留数值、单位、定义、样本、窗口、环境（可沿用事件范围）、基线与可比性。没有可比基线可省略 baseline；有基线须说明可比性，不能用目标替代基线。不要从多个 P95 求平均或把累计快照相加。
 - `next_action` 和 `acceptance` 写可执行动作与判断完成的方法；已有负责人就沿用，未指定写“未指定”，不要推断他人的承诺或伪造截止日。新建议在结果或下一步注明“建议”。
 - `sources` 使用已核验的持久链接，至少一条；新台账不接收没有来源的成果。用户原有待办/缺陷仍在其唯一登记表跟踪，这里只引用。
 
-## 并发、修订和查询
+## 并发、晋升、生命周期、查询与年报命令
 
 ```bash
-python3 scripts/weekly_review.py record-progress --path <vault内台账.md> --file <事件.json> --recorded-on YYYY-MM-DD
-python3 scripts/weekly_review.py read-progress --path <台账.md> --until YYYY-MM-DD --workstream 推荐系统
+# 1. 写入新事件（自动落入 事件分片/<主线>.md，不再往冻结的历史单文件大台账追加）
+python3 scripts/weekly_review.py record-progress --file <事件.json> --recorded-on YYYY-MM-DD
+
+# 2. 编译活页总档（进行中/ + 已收官/）、全景与关联地图（含候选晋升表）与 Obsidian Bases
+python3 scripts/weekly_review.py sync-workstreams
+
+# 3. 检查哪些短线已具备晋升长线条件；随时灵活将短线升级为长线（自动回填近期日报）
+python3 scripts/weekly_review.py check-promotions --days 30
+python3 scripts/weekly_review.py promote-workstream --workstream <主线名> --project <项目名> --reason "<依据>" --north-star "<长期北极星目标>"
+
+# 4. 阶段收官归档 / 重新激活
+python3 scripts/weekly_review.py archive-workstream --workstream <主线名> --lifecycle completed --reason "<结项说明>"
+python3 scripts/weekly_review.py reopen-workstream --workstream <主线名>
+
+# 5. 周报 / 月报 / 季报 / 年报一键编译材料包（自动汇总进行中+已收官长线、量化成效总表、里程碑、演进取舍与短线）
+python3 scripts/weekly_review.py digest --start 2026-01-01 --end 2026-12-31 --period-type annual \
+  --out <缓存/annual-digest.json> --markdown-out <缓存/annual-digest.md>
+
+# 6. 并发写后与定期质量体检
+python3 scripts/weekly_review.py verify-vault-health --days 14
 ```
+
+- `sync-workstreams` 会自动合并历史只读归档与全部 `事件分片/*.md`，将活跃长线编译到 `<workstream_dir>/进行中/<主线>.md`、已收官长线保留在 `<workstream_dir>/已收官/<主线>.md`，并自动生成单页全景图 `<workstream_dir>/00_长线项目全景与关联地图.md` 与三视图 Obsidian Bases（`Memory/index/Long-Line Workstreams.base`）。每次新增或晋升后立即运行一次即可。
 
 脚本复用会话总结的文件锁，锁内重读、去重并原子保存，适合多个会话同时写同一台账。同键同内容不重复追加；同键不同内容拒绝覆盖。事实更正时新增事件并用 `supersedes: [旧key]` 明示替代，保留原基线和来源。补写早期事件不会覆盖晚期状态。读取按事实日期排序，不能用文件修改时间判断进展。
 

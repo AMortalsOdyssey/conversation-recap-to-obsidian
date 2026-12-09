@@ -1,12 +1,19 @@
 {
   "vault": "YOUR_VAULT_NAME",
   "vault_path": "/absolute/path/to/your/vault",
-  "daily_dir": "daily",
-  "weekly_dir": "weekly",
-  "monthly_dir": "monthly",
-  "index_dir": "index",
+  "daily_dir": "Memory/daily",
+  "weekly_dir": "Memory/weekly",
+  "monthly_dir": "Memory/monthly",
+  "annual_dir": "Memory/annual",
+  "index_dir": "Memory/index",
+  "workstream_dir": "projects/workstreams",
+  "active_workstream_subdir": "进行中",
+  "archived_workstream_subdir": "已收官",
+  "event_shard_dir": "projects/workstreams/事件分片",
   "queue_db": "",
   "obsidian_bin": "obsidian",
+  "author": "",
+  "legacy_progress_notes": {},
   "progress_notes": {},
   "weekly_style_reference": ""
 }

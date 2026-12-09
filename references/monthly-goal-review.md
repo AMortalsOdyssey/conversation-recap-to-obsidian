@@ -20,13 +20,13 @@ Read [observations.md](observations.md) for the shared evidence and comparabilit
 ## 1. Establish scope and inventory the source
 
 1. Resolve the reporting month, the project or goal, the form headings, and the destination from the user request and any screenshot. Without a screenshot, use the default headings in section 3.
-2. Read the relevant [project progress records](workstream-tracking.md) for dated milestones, carried-forward actions and metric baselines; follow their source records when facts are unclear. The tracker complements, rather than replaces, the full Daily Note inventory. Read the previous month's review if one exists and keep its `下月重点动作` and key observations/baselines at hand. Plans feed alignment; observations feed the separate metric comparison. Follow their sources when definitions or windows are missing. The plan feeds the private alignment section (section 3), **not** this month's `本月目标`. Never let a planned item silently disappear between months.
+2. Read `<workstream_dir>/00_长线项目全景与关联地图.md`, active Long-Line Living Dossiers (`<workstream_dir>/<workstream>.md`), and run `weekly_review.py digest --start YYYY-MM-01 --end YYYY-MM-DD` alongside the relevant [project progress records](workstream-tracking.md) for dated milestones, cross-workstream links, `evolution`/`tradeoffs`, carried-forward actions, and metric baselines; follow their source records when facts are unclear. The tracker and living dossiers complement, rather than replace, the full Daily Note inventory. Read the previous month's review if one exists and keep its `下月重点动作` and key observations/baselines at hand. Plans feed alignment; observations feed the separate metric comparison. Follow their sources when definitions or windows are missing. The plan feeds the private alignment section (section 3), **not** this month's `本月目标`. Never let a planned item silently disappear between months.
 3. Build the ledger with the script, writing it **outside the vault** (the scratchpad or a temp dir):
 
    ```bash
    python3 scripts/recap_manager.py inventory-month --month 2026-08 \
-     --tags alpha,coresvc,结算 --work-item-prefixes PROJ,PLAT \
-     --keywords 结算,mediaproxy,gateway --project Alpha \
+     --tags app,backend,checkout --work-item-prefixes CORE,PLAT \
+     --keywords 结算,gateway,worker --project MyProject \
      --brief --out /path/outside/vault/ledger-brief.md
    python3 scripts/recap_manager.py inventory-month --month 2026-08 ... --out /path/outside/vault/ledger.md
    ```

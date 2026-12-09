@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import tempfile
+import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -224,19 +225,359 @@ def adapt_record(item: dict) -> tuple[dict | None, bool]:
     return None, False
 
 
-def render_outputs(folder: Path, manifest: dict) -> None:
-    segments = manifest["segments"]
-    all_records = []
-    for seg in segments:
+def to_local_dt(ts: str | None, tz_offset_hours: int | None = None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed
+    if tz_offset_hours is not None:
+        return parsed.astimezone(dt.timezone(dt.timedelta(hours=tz_offset_hours)))
+    return parsed.astimezone()
+
+
+WORK_ITEM_RE = re.compile(r"\b[A-Z]{2,5}-[A-Z]{2,5}-\d{5,6}-\d+\b")
+MR_RE = re.compile(r"\b(?:[a-z0-9_.-]+/[a-z0-9_.-]+!|merge_requests/)(\d{2,6})\b")
+MR_FULL_RE = re.compile(r"\b[a-z0-9_.-]+/[a-z0-9_.-]+!\d{2,6}\b")
+PIPELINE_RE = re.compile(r"(?:pipelineRunId[=:]\s*|流水线\s*#?)(\d{5,7})\b")
+DOC_RE = re.compile(r"(?:[a-zA-Z0-9_-]+/[^\s\"'`<>()\[\]]+|20\d{6}_\d+_[^\s\"'`<>()\[\]]+)\.(?:md|html)")
+PIVOT_TERMS = (
+    "第一性原理",
+    "根因",
+    "OOMKilled",
+    "假阳性",
+    "幸存者偏差",
+    "碰撞偏误",
+    "为什么不",
+    "取舍",
+    "暂缓",
+    "推翻",
+    "改为",
+    "重开",
+    "演进",
+    "trade off",
+    "trade-off",
+)
+
+
+def extract_signals(text: str) -> dict:
+    if not text:
+        return {"work_items": [], "mrs": [], "pipelines": [], "docs": [], "pivot_cues": []}
+    work_items = list(dict.fromkeys(WORK_ITEM_RE.findall(text)))
+    mrs = list(dict.fromkeys(MR_FULL_RE.findall(text)))
+    if not mrs:
+        mrs = [f"!{m}" for m in dict.fromkeys(MR_RE.findall(text))]
+    pipelines = list(dict.fromkeys(PIPELINE_RE.findall(text)))
+    raw_docs = DOC_RE.findall(text)
+    docs: list[str] = []
+    seen_doc_names: set[str] = set()
+    for d in raw_docs:
+        unquoted = urllib.parse.unquote(d)
+        base = Path(unquoted).name
+        if base not in seen_doc_names:
+            seen_doc_names.add(base)
+            docs.append(unquoted)
+    lower = text.lower()
+    pivots = [term for term in PIVOT_TERMS if term.lower() in lower]
+    return {
+        "work_items": work_items,
+        "mrs": mrs,
+        "pipelines": pipelines,
+        "docs": docs,
+        "pivot_cues": pivots,
+    }
+
+
+def merge_signals(items: list[dict]) -> dict:
+    out = {k: [] for k in ("work_items", "mrs", "pipelines", "docs", "pivot_cues")}
+    for sig in items:
+        for k in out:
+            for v in sig.get(k, []):
+                if v not in out[k]:
+                    out[k].append(v)
+    return out
+
+
+def load_all_records(folder: Path, manifest: dict) -> list[dict]:
+    all_records: list[dict] = []
+    for seg in manifest["segments"]:
         p = folder / seg["file"]
         if p.is_file():
             for line in p.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     all_records.append(json.loads(line))
+    return all_records
+
+
+def group_turns(all_records: list[dict], tz_offset_hours: int | None = None) -> list[dict]:
+    """Group archived records into full lossless Turn objects with local dates & signals."""
+    turns: list[dict] = []
+    current: dict | None = None
+
+    def flush():
+        nonlocal current
+        if current is None:
+            return
+        combined = "\n".join([current["user_text"], *current["assistant_texts"]])
+        current["tools"] = list(dict.fromkeys(current["tools"]))
+        current["final_assistant"] = current["assistant_texts"][-1] if current["assistant_texts"] else ""
+        current["chars"] = len(current["user_text"]) + sum(len(x) for x in current["assistant_texts"])
+        current["signals"] = extract_signals(combined + "\n" + " ".join(current["tools"]))
+        turns.append(current)
+        current = None
+
+    for rec in all_records:
+        kind = rec.get("kind")
+        step = rec.get("step_index")
+        ts = rec.get("timestamp") or ""
+        if kind == "user":
+            flush()
+            text = str(rec.get("text") or "").strip()
+            local_dt = to_local_dt(ts, tz_offset_hours)
+            first_line = text.splitlines()[0][:110] if text else "(empty)"
+            current = {
+                "turn": len(turns) + 1,
+                "step_start": step,
+                "step_end": step,
+                "timestamp": ts,
+                "local_date": local_dt.date().isoformat() if local_dt else "unknown",
+                "local_time": local_dt.strftime("%H:%M") if local_dt else "",
+                "user_text": text,
+                "user_headline": first_line,
+                "assistant_texts": [],
+                "final_assistant": "",
+                "tools": [],
+                "compactions_inside": 0,
+                "chars": len(text),
+                "signals": {},
+            }
+        elif kind == "compaction_checkpoint":
+            if current is not None:
+                current["compactions_inside"] += 1
+                if step is not None:
+                    current["step_end"] = step
+        elif kind == "tool_plan":
+            if current is not None:
+                if step is not None:
+                    current["step_end"] = step
+                for t in rec.get("tools", []):
+                    name = t.get("name", "")
+                    summ = t.get("summary", {})
+                    detail = summ.get("Path") or summ.get("toolSummary") or summ.get("focus") or summ.get("query") or ""
+                    if detail:
+                        current["tools"].append(f"`{name}`({Path(detail).name if detail.startswith('/') else detail[:45]})")
+                    elif name:
+                        current["tools"].append(f"`{name}`")
+        elif kind == "assistant":
+            if current is not None:
+                if step is not None:
+                    current["step_end"] = step
+                txt = str(rec.get("text") or "").strip()
+                if txt:
+                    current["assistant_texts"].append(txt)
+                for t in rec.get("tools", []):
+                    name = t.get("name", "")
+                    if name:
+                        current["tools"].append(f"`{name}`")
+    flush()
+    return turns
+
+
+def recommend_mode(turns: list[dict], compactions: int) -> dict:
+    total_chars = sum(t["chars"] for t in turns)
+    days = sorted({t["local_date"] for t in turns if t["local_date"] != "unknown"})
+    agg = merge_signals([t["signals"] for t in turns])
+    pivot_turns = sum(1 for t in turns if t["signals"].get("pivot_cues"))
+    reasons: list[str] = []
+    if len(turns) >= 35 or total_chars >= 120000 or compactions >= 10:
+        mode = "map_reduce"
+        if len(turns) >= 35:
+            reasons.append(f"用户轮次达到 {len(turns)} 轮（≥35），单窗口无法无损通读")
+        if total_chars >= 120000:
+            reasons.append(f"公开正文累计 {total_chars} 字符（≥120k），需要分块 Map-Reduce 抽取")
+        if compactions >= 10:
+            reasons.append(f"上下文压缩 {compactions} 次（≥10），必须分段回溯全历程")
+    elif compactions >= 1 or len(days) >= 2 or len(agg["work_items"]) >= 2 or len(turns) > 12 or pivot_turns >= 3:
+        mode = "evolution_record"
+        if len(days) >= 2:
+            reasons.append(f"跨 {len(days)} 个自然日（{days[0]} ~ {days[-1]}），须按工作发生日分日写入日报")
+        if compactions >= 1:
+            reasons.append(f"经历 {compactions} 次上下文压缩，须从归档还原早期演进脉络")
+        if len(agg["work_items"]) >= 2:
+            reasons.append(f"涵盖 {len(agg['work_items'])} 个工作项，须先沉淀演进与实施记录再做索引")
+        if pivot_turns >= 3:
+            reasons.append(f"存在 {pivot_turns} 轮架构/根因/取舍转向，须保留决策矩阵与心路历程")
+        if len(turns) > 12 and not reasons:
+            reasons.append(f"会话长达 {len(turns)} 轮，宜沉淀独立演进记录供周报复用")
+    else:
+        mode = "standard"
+        reasons.append("单日短会话，直接写精炼 Daily Note 条目即可")
+    return {
+        "mode": mode,
+        "reasons": reasons,
+        "turns": len(turns),
+        "compactions": compactions,
+        "days": days,
+        "total_chars": total_chars,
+        "pivot_turns": pivot_turns,
+        "signals": agg,
+    }
+
+
+def build_outline(folder: Path, manifest: dict, tz_offset_hours: int | None = None) -> dict:
+    all_records = load_all_records(folder, manifest)
+    turns = group_turns(all_records, tz_offset_hours)
+    compactions = sum(1 for r in all_records if r.get("kind") == "compaction_checkpoint")
+    rec = recommend_mode(turns, compactions)
+
+    by_date: dict[str, list[dict]] = {}
+    for t in turns:
+        by_date.setdefault(t["local_date"], []).append(t)
+    date_buckets = []
+    for d in sorted(by_date):
+        group = by_date[d]
+        date_buckets.append({
+            "date": d,
+            "turn_from": group[0]["turn"],
+            "turn_to": group[-1]["turn"],
+            "turns_count": len(group),
+            "chars": sum(x["chars"] for x in group),
+            "compactions": sum(x["compactions_inside"] for x in group),
+            "signals": merge_signals([x["signals"] for x in group]),
+        })
+
+    turn_index = [
+        {
+            "turn": t["turn"],
+            "date": t["local_date"],
+            "time": t["local_time"],
+            "step_start": t["step_start"],
+            "step_end": t["step_end"],
+            "chars": t["chars"],
+            "assistant_count": len(t["assistant_texts"]),
+            "compactions_inside": t["compactions_inside"],
+            "headline": t["user_headline"],
+            "signals": t["signals"],
+        }
+        for t in turns
+    ]
+    return {
+        "session_id": manifest["session_id"],
+        "recommended": rec,
+        "date_buckets": date_buckets,
+        "turns": turn_index,
+    }
+
+
+def plan_chunks(turns: list[dict], max_chars: int = 28000, max_turns: int = 10) -> list[dict]:
+    """Partition turns into bounded chunks respecting date and compaction boundaries."""
+    chunks: list[dict] = []
+    buf: list[dict] = []
+    buf_chars = 0
+
+    def flush():
+        nonlocal buf, buf_chars
+        if not buf:
+            return
+        chunks.append({
+            "chunk_id": len(chunks) + 1,
+            "turn_from": buf[0]["turn"],
+            "turn_to": buf[-1]["turn"],
+            "turns_count": len(buf),
+            "dates": sorted({x["local_date"] for x in buf}),
+            "chars": buf_chars,
+            "compactions": sum(x["compactions_inside"] for x in buf),
+            "signals": merge_signals([x["signals"] for x in buf]),
+            "headlines": [f"T{x['turn']}: {x['user_headline'][:60]}" for x in buf],
+        })
+        buf = []
+        buf_chars = 0
+
+    for t in turns:
+        date_changed = bool(buf and t["local_date"] != buf[-1]["local_date"])
+        size_overflow = bool(buf and (buf_chars + t["chars"] > max_chars or len(buf) >= max_turns))
+        if date_changed or size_overflow:
+            flush()
+        buf.append(t)
+        buf_chars += t["chars"]
+        if t["compactions_inside"] > 0 and buf_chars >= max_chars // 2:
+            flush()
+    flush()
+    return chunks
+
+
+def read_turns(
+    turns: list[dict],
+    turn_from: int,
+    turn_to: int,
+    max_chars: int = 24000,
+    offset: int = 0,
+    include_tools: bool = False,
+) -> dict:
+    selected = [t for t in turns if turn_from <= t["turn"] <= turn_to]
+    parts: list[str] = []
+    for t in selected:
+        header = f"=== Turn {t['turn']} | {t['local_date']} {t['local_time']} | steps {t['step_start']}..{t['step_end']} ==="
+        block = [header, f"[USER]\n{t['user_text']}"]
+        if include_tools and t["tools"]:
+            block.append(f"[TOOLS]\n{', '.join(t['tools'][:25])}")
+        for idx, reply in enumerate(t["assistant_texts"], 1):
+            label = "[ASSISTANT FINAL]" if idx == len(t["assistant_texts"]) else f"[ASSISTANT #{idx}]"
+            block.append(f"{label}\n{reply}")
+        parts.append("\n\n".join(block))
+    full_text = "\n\n---\n\n".join(parts)
+    total = len(full_text)
+    start = max(0, min(offset, total))
+    end = min(total, start + max(1000, max_chars))
+    return {
+        "turn_from": turn_from,
+        "turn_to": turn_to,
+        "matched_turns": len(selected),
+        "offset": start,
+        "end": end,
+        "total_chars": total,
+        "next_offset": end if end < total else None,
+        "content": full_text[start:end],
+    }
+
+
+def search_archive(turns: list[dict], pattern: str, limit: int = 30) -> list[dict]:
+    rx = re.compile(pattern, re.IGNORECASE)
+    hits: list[dict] = []
+    for t in turns:
+        sources = [("user", t["user_text"])] + [
+            (f"assistant#{i}", txt) for i, txt in enumerate(t["assistant_texts"], 1)
+        ]
+        for role, text in sources:
+            for m in rx.finditer(text):
+                lo = max(0, m.start() - 100)
+                hi = min(len(text), m.end() + 140)
+                snippet = text[lo:hi].replace("\n", " ")
+                hits.append({
+                    "turn": t["turn"],
+                    "date": t["local_date"],
+                    "time": t["local_time"],
+                    "role": role,
+                    "match": m.group(0),
+                    "snippet": snippet,
+                })
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def render_outputs(folder: Path, manifest: dict) -> None:
+    segments = manifest["segments"]
+    all_records = load_all_records(folder, manifest)
+    turns = group_turns(all_records)
 
     users = [r for r in all_records if r.get("kind") == "user"]
     assistants = [r for r in all_records if r.get("kind") == "assistant"]
     checkpoints = [r for r in all_records if r.get("kind") == "compaction_checkpoint"]
+    rec = recommend_mode(turns, len(checkpoints))
 
     idx_lines = [
         "# Antigravity 会话资料索引",
@@ -245,6 +586,8 @@ def render_outputs(folder: Path, manifest: dict) -> None:
         "",
         f"- 会话 ID：`{manifest['session_id']}`",
         f"- 适配器：`{manifest['adapter']}`",
+        f"- 推荐总结模式：`{rec['mode']}`（{'；'.join(rec['reasons'])}）",
+        f"- 覆盖日期：{', '.join(rec['days']) if rec['days'] else '未知'}",
         f"- 已保存分段：{len(segments)}",
         f"- 用户轮次：{len(users)} ｜ 助手公开回复：{len(assistants)} ｜ 上下文压缩节点：{len(checkpoints)}",
         f"- 里程碑摘要：[milestones.md](milestones.md)",
@@ -488,6 +831,44 @@ def main() -> int:
     p_comb.add_argument("--output", required=True)
     p_comb.add_argument("--root")
 
+    p_out = sub.add_parser("outline")
+    p_out.add_argument("--session", required=True)
+    p_out.add_argument("--transcript")
+    p_out.add_argument("--format", choices=("json", "markdown"), default="json")
+    p_out.add_argument("--tz-offset", type=int, default=None)
+    p_out.add_argument("--no-capture", action="store_true")
+    p_out.add_argument("--root")
+
+    p_chunks = sub.add_parser("plan-chunks")
+    p_chunks.add_argument("--session", required=True)
+    p_chunks.add_argument("--transcript")
+    p_chunks.add_argument("--max-chars", type=int, default=28000)
+    p_chunks.add_argument("--max-turns", type=int, default=10)
+    p_chunks.add_argument("--tz-offset", type=int, default=None)
+    p_chunks.add_argument("--no-capture", action="store_true")
+    p_chunks.add_argument("--root")
+
+    p_read = sub.add_parser("read-turns")
+    p_read.add_argument("--session", required=True)
+    p_read.add_argument("--transcript")
+    p_read.add_argument("--from", dest="turn_from", type=int, required=True)
+    p_read.add_argument("--to", dest="turn_to", type=int, required=True)
+    p_read.add_argument("--max-chars", type=int, default=24000)
+    p_read.add_argument("--offset", type=int, default=0)
+    p_read.add_argument("--include-tools", action="store_true")
+    p_read.add_argument("--tz-offset", type=int, default=None)
+    p_read.add_argument("--no-capture", action="store_true")
+    p_read.add_argument("--root")
+
+    p_search = sub.add_parser("search")
+    p_search.add_argument("--session", required=True)
+    p_search.add_argument("--transcript")
+    p_search.add_argument("--query", required=True)
+    p_search.add_argument("--limit", type=int, default=30)
+    p_search.add_argument("--tz-offset", type=int, default=None)
+    p_search.add_argument("--no-capture", action="store_true")
+    p_search.add_argument("--root")
+
     args = parser.parse_args()
     if args.cmd == "hook":
         handle_hook()
@@ -508,6 +889,57 @@ def main() -> int:
         out = combine_milestones(root, args.sessions, args.output)
         print(json.dumps({"ok": True, "combined": str(out)}, ensure_ascii=False))
         return 0
+    if args.cmd in {"outline", "plan-chunks", "read-turns", "search"}:
+        if args.no_capture:
+            folder = session_dir(root, args.session)
+            manifest = load_manifest(folder, args.session)
+        else:
+            folder, manifest = capture(root, args.session, transcript=args.transcript, reason=f"cli_{args.cmd}")
+        if args.cmd == "outline":
+            out = build_outline(folder, manifest, args.tz_offset)
+            if args.format == "markdown":
+                rec = out["recommended"]
+                lines = [
+                    f"# 会话脉络总览（`{out['session_id']}`）",
+                    "",
+                    f"- **推荐总结模式**：`{rec['mode']}`（{'；'.join(rec['reasons'])}）",
+                    f"- **规模**：{rec['turns']} 轮 · {rec['compactions']} 次压缩 · {rec['total_chars']} 字符 · 跨 {len(rec['days'])} 天（{', '.join(rec['days'])}）",
+                    f"- **识别工作项**：{', '.join(rec['signals']['work_items']) or '无'}",
+                    f"- **识别 MR**：{', '.join(rec['signals']['mrs']) or '无'}",
+                    "",
+                    "## 按工作发生日分组",
+                    "| 日期 | 轮次 | 字符 | 压缩 | 工作项 | 文档 |",
+                    "| --- | --- | ---: | ---: | --- | --- |",
+                ]
+                for b in out["date_buckets"]:
+                    lines.append(
+                        f"| {b['date']} | T{b['turn_from']}–T{b['turn_to']} ({b['turns_count']}) | {b['chars']} | {b['compactions']} | "
+                        f"{', '.join(b['signals']['work_items']) or '-'} | {', '.join(Path(x).name for x in b['signals']['docs'][:3]) or '-'} |"
+                    )
+                print("\n".join(lines))
+            else:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        turns = group_turns(load_all_records(folder, manifest), args.tz_offset)
+        if args.cmd == "plan-chunks":
+            chunks = plan_chunks(turns, max_chars=args.max_chars, max_turns=args.max_turns)
+            print(json.dumps({"session_id": manifest["session_id"], "chunks": chunks}, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "read-turns":
+            res = read_turns(
+                turns,
+                turn_from=args.turn_from,
+                turn_to=args.turn_to,
+                max_chars=args.max_chars,
+                offset=args.offset,
+                include_tools=args.include_tools,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "search":
+            hits = search_archive(turns, args.query, limit=args.limit)
+            print(json.dumps({"session_id": manifest["session_id"], "query": args.query, "hits": hits}, ensure_ascii=False, indent=2))
+            return 0
     return 1
 
 

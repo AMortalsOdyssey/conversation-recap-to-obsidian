@@ -256,5 +256,83 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(saved['hooks']['SessionStart']), 1)
 
 
+class AntigravityArchiveEvolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self.tmp.name)
+        self.root = self.work / 'archive_root'
+        self.sid = 'ag-mega-session-01'
+        self.transcript = self.work / 'transcript_full.jsonl'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_records(self, rows):
+        self.transcript.write_text(
+            '\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n',
+            encoding='utf-8',
+        )
+
+    def test_outline_plan_chunks_read_turns_and_search_handle_mega_sessions(self):
+        import antigravity_session_archive as ag
+        rows = []
+        step = 0
+        # 40 turns across 3 days with 11 compactions -> triggers map_reduce mode
+        for i in range(1, 41):
+            day = '2026-12-07' if i <= 10 else ('2026-12-08' if i <= 30 else '2026-12-09')
+            ts = f'{day}T{(i % 12) + 1:02d}:00:00Z'
+            wi = 'PLAT-FLOW-261207-2' if i <= 10 else ('PLAT-FLOW-261208-2' if i <= 30 else 'PLAT-FLOW-261209-2')
+            rows.append({
+                'type': 'USER_INPUT',
+                'step_index': step,
+                'created_at': ts,
+                'content': f'<USER_REQUEST>\n第 {i} 轮讨论：为什么不直接用方案 B？请评估取舍。\n</USER_REQUEST>',
+            })
+            step += 1
+            rows.append({
+                'type': 'PLANNER_RESPONSE',
+                'step_index': step,
+                'created_at': ts,
+                'content': f'已定位根因并完成 {wi}（org/repo!{100 + i}，流水线 #{90000 + i}），暂缓方案 B。' + ('细节' * 220),
+            })
+            step += 1
+            if i % 4 == 0:
+                rows.append({'type': 'CHECKPOINT', 'step_index': step, 'created_at': ts, 'content': 'compacted'})
+                step += 1
+        self.write_records(rows)
+
+        folder, manifest = ag.capture(self.root, self.sid, transcript=str(self.transcript), reason='test')
+        out = ag.build_outline(folder, manifest, tz_offset_hours=8)
+        self.assertEqual(out['recommended']['mode'], 'map_reduce')
+        self.assertEqual(out['recommended']['turns'], 40)
+        self.assertEqual(out['recommended']['compactions'], 10)
+        self.assertEqual(len(out['date_buckets']), 3)
+        self.assertIn('PLAT-FLOW-261207-2', out['recommended']['signals']['work_items'])
+        self.assertIn('PLAT-FLOW-261209-2', out['recommended']['signals']['work_items'])
+        self.assertIn('org/repo!140', out['recommended']['signals']['mrs'])
+
+        turns = ag.group_turns(ag.load_all_records(folder, manifest), tz_offset_hours=8)
+        chunks = ag.plan_chunks(turns, max_chars=4000, max_turns=8)
+        self.assertGreaterEqual(len(chunks), 5)
+        self.assertEqual(chunks[0]['turn_from'], 1)
+        self.assertEqual(chunks[-1]['turn_to'], 40)
+
+        # Paged lossless read across turns 1..3
+        combined = ''
+        offset = 0
+        while True:
+            page = ag.read_turns(turns, 1, 3, max_chars=1000, offset=offset)
+            combined += page['content']
+            if page['next_offset'] is None:
+                break
+            offset = page['next_offset']
+        self.assertIn('PLAT-FLOW-261207-2', combined)
+        self.assertIn('=== Turn 3', combined)
+
+        hits = ag.search_archive(turns, r'org/repo!135')
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['turn'], 35)
+
+
 if __name__ == '__main__':
     unittest.main()

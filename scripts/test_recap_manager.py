@@ -344,7 +344,7 @@ word_count: 1
 - 核心解决的问题：同步上报在网关超时边界下容易误判失败。
 - 关键点：receipt-first 先返回收据，再由后台 worker 完成索引。
 - 结论/产出：完成异步上报边界梳理，并把验证方式沉淀进 Daily Note。
-- 相关文档：[[myproject/betatool/changelog/features/team-sharing.md]]
+- 相关文档：[[myproject/beta/changelog/features/team-sharing.md]]
 - 标签：#team-sharing
 
 ### 2. Obsidian 与 Skill 工作流
@@ -377,7 +377,7 @@ word_count: 1
 ### 3. Alpha 测试验证
 - 结论/产出：完成测试环境部署和真机验收。
 
-### 4. BetaTool Team Sharing
+### 4. Beta Team Sharing
 - 结论/产出：修复误触发并发布新版本。
 <!-- AI_SUMMARY_END -->
 """
@@ -388,7 +388,7 @@ word_count: 1
         self.assertIn("   - 结算问题修复：修复状态栏消失和弹窗被覆盖。", brief)
         self.assertIn("   - 性能优化：优化远程图片与多图缩略图处理。", brief)
         self.assertIn("   - 测试验证：完成测试环境部署和真机验收。", brief)
-        self.assertIn("2. BetaTool Team Sharing：修复误触发并发布新版本。", brief)
+        self.assertIn("2. Beta Team Sharing：修复误触发并发布新版本。", brief)
         self.assertNotIn("2. Alpha", brief)
 
     def test_weekly_brief_groups_repeated_cjk_project_prefixes(self):
@@ -1099,9 +1099,9 @@ class MonthlyReviewTests(unittest.TestCase):
             self.assertEqual(meta['updated'], dt.date.today().isoformat())
 
     def test_work_item_prefix_sees_through_wikilinks_and_backticks(self):
-        self.assertEqual(recap_manager.work_item_prefix('[[alpha/方案#^proj-mod-26810-1|PROJ-MOD-26810-1]]'), 'PROJ')
-        self.assertEqual(recap_manager.work_item_display('[[alpha/方案#^proj-mod-26810-1|PROJ-MOD-26810-1]]'), 'PROJ-MOD-26810-1')
-        self.assertEqual(recap_manager.work_item_prefix('`PLAT-OPS-26825-1`'), 'PLAT')
+        self.assertEqual(recap_manager.work_item_prefix('[[projects/plan#^proj-mod-26810-1|PROJ-MOD-26810-1]]'), 'PROJ')
+        self.assertEqual(recap_manager.work_item_display('[[projects/plan#^proj-mod-26810-1|PROJ-MOD-26810-1]]'), 'PROJ-MOD-26810-1')
+        self.assertEqual(recap_manager.work_item_prefix('`PLAT-DPLY-26825-1`'), 'PLAT')
         self.assertEqual(recap_manager.work_item_prefix('随便一句'), '')
 
     def test_block_list_frontmatter_survives_a_rewrite(self):
@@ -1276,3 +1276,82 @@ class EntryLengthGuardTests(unittest.TestCase):
 
             self.assertIn('#### 允许截断 — 10:00', note)
             self.assertIn('…', note)
+
+    def test_parse_tags_ignores_numeric_refs_and_anchors(self):
+        text = '发布流水线 #102030 与构建 #227 及 #544部署成功；锚点 [[doc#^plat-flow-1]] 和 https://x.com/a#section；真实标签 #alpha #summary-skill #线上排障'
+        tags = recap_manager.parse_tags_text(text)
+        self.assertEqual(tags, ['alpha', 'summary-skill', '线上排障'])
+
+    def test_validate_vault_links_rejects_external_paths_and_urls(self):
+        self.assertEqual(recap_manager.validate_vault_links('projects/AB实验平台/doc.md,[[projects/a#^id|A]]'), [])
+        bad = recap_manager.validate_vault_links('/path/to/local/rules.md,https://example.com')
+        self.assertEqual(len(bad), 2)
+
+    def test_replace_summary_rejects_empty_or_missing_heading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_test_config(root)
+            empty_file = root / 'empty.md'
+            empty_file.write_text('   \n', encoding='utf-8')
+            bad_file = root / 'bad.md'
+            bad_file.write_text('只有正文没有标题\n', encoding='utf-8')
+
+            for fpath in (empty_file, bad_file):
+                class Args:
+                    config = None
+                    obsidian_bin = cfg['obsidian_bin']
+                    vault = cfg['vault']
+                    vault_path = cfg['vault_path']
+                    daily_dir = cfg['daily_dir']
+                    weekly_dir = None
+                    monthly_dir = None
+                    index_dir = None
+                    queue_db = cfg['queue_db']
+                    date = '2026-08-10'
+                    file = str(fpath)
+
+                with self.assertRaises(ValueError):
+                    recap_manager.cmd_replace_summary(Args)
+
+    def test_antigravity_transcript_timestamps_are_parsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'transcript_full.jsonl'
+            rows = [
+                {'type': 'USER_INPUT', 'created_at': '2026-12-07T13:55:57Z', 'content': '<USER_REQUEST>\n帮我查正式环境\n</USER_REQUEST>'},
+                {'type': 'USER_INPUT', 'created_at': '2026-12-08T04:24:41Z', 'content': '<USER_REQUEST>\n第一性原理审视\n</USER_REQUEST>'},
+            ]
+            p.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            stamps = recap_manager.transcript_user_turn_timestamps(p)
+            self.assertEqual(stamps, ['2026-12-07T13:55:57Z', '2026-12-08T04:24:41Z'])
+
+    def test_dual_track_daily_summary_splits_long_line_and_short_line(self):
+        note = """---
+date: 2026-12-09
+type: daily
+---
+# 2026-12-09
+
+#### AB 序贯防偷看上线 — 01:45
+
+- **结果**: 已上线海外正式双服务。
+- **处理**: 落地 OBF 序贯保护与只读池隔离。
+- **要点**: 期中防偷看同时保留护栏安全优先。
+- **项目进展**: [[projects/ledger#^progress-1|重点项目 · AB 实验平台]]
+- **类型**: 长线主线
+- **文档**: 无
+- **标签**: #alpha
+
+#### 排查单个账号异常 — 09:30
+
+- **结果**: 已定位并回复运营。
+- **处理**: 核对旧缓存键并清理。
+- **要点**: 历史键须按版本号失效。
+- **类型**: 短线事项
+- **文档**: 无
+- **标签**: #线上排障
+"""
+        summary = recap_manager.build_daily_summary_from_note(note)
+        self.assertIn('#### 长线主线推进', summary)
+        self.assertIn('#### 短线交付与线上排障', summary)
+        self.assertIn('AB 序贯防偷看上线', summary)
+        self.assertIn('排查单个账号异常', summary)

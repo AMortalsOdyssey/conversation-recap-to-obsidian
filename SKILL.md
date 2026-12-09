@@ -100,7 +100,9 @@ Use this when the user has just finished one conversation or one work block and 
 
 Create a new item in the daily note as source material for later summaries.
 
-For work with continuing goals, material metrics, milestones or follow-up dependencies, also read [references/workstream-tracking.md](references/workstream-tracking.md). Link the existing workstream, append only this session’s dated advance to its progress note with `record-progress`, and keep the Daily Note’s `进展` line concise. Verify both destinations before archive cleanup. Standalone minor tasks do not need a new tracking hierarchy.
+For work with continuing goals, material metrics, milestones or follow-up dependencies, also read [references/workstream-tracking.md](references/workstream-tracking.md). Link the existing workstream, append only this session’s dated advance to its progress note with `record-progress` (populating `evolution` and `tradeoffs` when architecture or design decisions shifted), and keep the Daily Note’s `进展` line concise. Verify both destinations before archive cleanup. Standalone minor tasks do not need a new tracking hierarchy.
+
+For multi-day, multi-compaction, multi-work-item, or deep architecture/performance evolution sessions (including 100× mega-sessions), first read [references/evolution-session-recap.md](references/evolution-session-recap.md). Run `scripts/antigravity_session_archive.py outline` (Antigravity) or `scripts/session_archive.py prepare` (Codex) to choose `standard`, `evolution_record`, or `map_reduce`. When `evolution_record` or `map_reduce` triggers, author the durable project 《演进与实施记录》 (capturing the chronological thinking path, Mermaid evolution map, why-vs-why-not decision matrix, metric baselines, and `^work-item` anchors) BEFORE writing concise per-work-date Daily Note entries and progress-ledger records so future weekly reports inherit the full reasoning rather than dry endpoint bullets.
 
 For a Codex session recap, first read [references/session-archive.md](references/session-archive.md).
 Run its prepare/read/review workflow before writing: collect the final unarchived tail,
@@ -144,7 +146,7 @@ from earlier turns of the current chat.
 
 `问题` is optional and only rendered when `--problem` is supplied. Supply it whenever the item fixed something: it supplies the problem statement for later synthesis (and the legacy weekly `核心解决的问题` field). A new weekly form may describe verified capability milestones, but must not invent a solved problem from missing evidence.
 
-`工作项` is optional and only rendered when `--work-items` is supplied. When the conversation contains work-item IDs, pass the 1-3 most important ones. If you know the source document, use a complete stable link such as `[[20260806_63_双姓名修复方案#^proj-mod-26806-4|PROJ-MOD-26806-4]]`; otherwise pass the bare ID, which is rendered as inline code instead of a phantom link. Never invent an ID, document path, heading, or block anchor.
+`工作项` is optional and only rendered when `--work-items` is supplied. When the conversation contains work-item IDs, pass the 1-3 most important ones. If you know the source document, use a complete stable link such as `[[20260806_01_修复方案#^proj-mod-26806-4|PROJ-MOD-26806-4]]`; otherwise pass the bare ID, which is rendered as inline code instead of a phantom link. Never invent an ID, document path, heading, or block anchor.
 
 ### Session recap guidance
 
@@ -384,10 +386,22 @@ python scripts/recap_manager.py replace-daily \
 
 The command saves an exact backup outside the vault and refuses a stale rewrite if another writer changed the note. On a mismatch, reread and incorporate the new content; do not merely substitute the new hash. Ordinary summary refreshes still use `replace-summary`.
 
-Inventory the exact reporting period before writing the new weekly form:
+Inventory the exact reporting period before writing weekly, monthly, quarterly, or annual reports (merging Daily Notes, sharded per-workstream events + frozen historical ledger, pre-period baselines, `evolution`/`tradeoffs`, outcome metrics tables, milestones, cross-workstream links, and active/archived Living Dossiers):
 
 ```bash
-python3 scripts/weekly_review.py inventory --start 2026-11-08 --end 2026-11-15 --out <session-cache>/week.json
+python3 scripts/weekly_review.py digest --start 2026-12-08 --end 2026-12-15 --period-type weekly \
+  --out <session-cache>/digest.json --markdown-out <session-cache>/digest.md
+# For monthly / quarterly / annual reviews, pass --period-type monthly|quarterly|annual and the full period range.
+```
+
+Record new progress events into per-workstream event shards (zero cross-workstream lock contention; frozen legacy monolithic ledger stays read-only), check/promote emerging short-line topics into long-line tracks flexibly, sync Living Dossiers (`进行中/` + `已收官/` + `00_长线项目全景与关联地图.md` + `Long-Line Workstreams.base`), and run post-write health verification:
+
+```bash
+python3 scripts/weekly_review.py record-progress --file <events.json> --recorded-on YYYY-MM-DD
+python3 scripts/weekly_review.py check-promotions --days 30
+python3 scripts/weekly_review.py promote-workstream --workstream "<名称>" --project "<项目名>" --reason "<晋升依据>"
+python3 scripts/weekly_review.py sync-workstreams
+python3 scripts/weekly_review.py verify-vault-health --days 14
 ```
 
 Use `save-weekly` and `check-weekly` as described in [weekly-report.md](references/weekly-report.md). `generate-weekly-auto` is only the legacy module-report generator.

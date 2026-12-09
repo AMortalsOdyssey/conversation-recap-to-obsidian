@@ -239,6 +239,248 @@ class WeeklyReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             weekly.record_progress(self.config, '../outside.md', example_event(), '2026-11-16')
 
+    def test_evolution_and_tradeoffs_round_trip_and_keep_legacy_compatible(self):
+        legacy = example_event('legacy-event', '2026-11-14')
+        weekly.record_progress(self.config, 'project/progress.md', legacy, '2026-11-16')
+        evolved = {
+            **example_event('evolved-event', '2026-11-15'),
+            'evolution': '从关闭嵌套层 SRM 误报出发，经 OOM 事故演进至 SQL 下推与序贯防偷看引擎。',
+            'tradeoffs': '选择 OBF 序贯检验加只读池隔离；暂缓全量 CUPED 与页面位置拆分，避免干扰首轮实验。',
+        }
+        weekly.record_progress(self.config, 'project/progress.md', evolved, '2026-11-16')
+        text = (self.vault / 'project/progress.md').read_text(encoding='utf-8')
+        self.assertIn('- **演进**：从关闭嵌套层 SRM 误报出发', text)
+        self.assertIn('- **取舍**：选择 OBF 序贯检验加只读池隔离', text)
+        parsed = weekly.read_events(text)
+        self.assertEqual(len(parsed), 2)
+        self.assertNotIn('evolution', parsed[0])
+        self.assertEqual(parsed[1]['tradeoffs'], evolved['tradeoffs'])
+
+        bad = {**evolved, 'key': 'bad-empty-evo', 'evolution': '   '}
+        with self.assertRaises(ValueError):
+            weekly.validate_event(bad)
+
+    def test_sync_workstreams_projects_cross_links_preserves_header_and_builds_digest(self):
+        cfg = {**self.config, 'workstream_dir': 'project/workstreams', 'progress_notes': {'Demo': 'project/progress.md'}}
+        # Pre-period baseline for AB platform & Recommendation
+        weekly.record_progress(cfg, 'project/progress.md', {
+            **example_event('ab-prev', '2026-11-30'),
+            'workstream': 'AB 实验平台',
+            'result': '完成离线 100 轮 AA 校验并上线实验秤。',
+        }, '2026-12-09')
+        weekly.record_progress(cfg, 'project/progress.md', {
+            **example_event('rec-prev', '2026-12-01'),
+            'workstream': '推荐系统',
+            'result': '完成 2.2.0 推荐引擎在新加坡正式发布。',
+        }, '2026-12-09')
+        # In-period event on AB platform enabling Recommendation, plus a short task plugged into Recommendation
+        weekly.record_progress(cfg, 'project/progress.md', {
+            **example_event('ab-now', '2026-12-08'),
+            'workstream': 'AB 实验平台',
+            'milestone': '海外正式上线 OBF 序贯防偷看与 OOM SQL 下推治理',
+            'horizon': 'week',
+            'evolution': '由现场 OOMKilled 事故演进至 PostgreSQL SQL 下推与序贯早停。',
+            'tradeoffs': '选 SQL 下推与只读池；暂缓全量 CUPED 与 ClickHouse。',
+            'related_workstreams': [
+                {'workstream': '推荐系统', 'relation': 'enables', 'note': '版本切片与 OOM 治理直接解锁推荐 2.2.0 实盘归因'},
+            ],
+            'result': '嵌套报表内存降 99%+ 且 14 次查看假阳性率压至 5.38%。',
+        }, '2026-12-09')
+        weekly.record_progress(cfg, 'project/progress.md', {
+            **example_event('short-node', '2026-12-08'),
+            'workstream': '决策岗小功能',
+            'kind': '专项任务',
+            'related_workstreams': [
+                {'workstream': '推荐系统', 'relation': 'feeds_node', 'note': '作为推荐运营闭环的一个短线节点'},
+            ],
+            'result': '给决策岗新增快捷配置入口并上线。',
+        }, '2026-12-09')
+
+        res = weekly.sync_workstreams(cfg, 'project/progress.md')
+        synced_names = [x['workstream'] for x in res['synced']]
+        self.assertIn('AB 实验平台', synced_names)
+        self.assertIn('推荐系统', synced_names)
+        self.assertNotIn('决策岗小功能', synced_names)  # short standalone task doesn't clutter long-line folder
+
+        # Verify incoming cross-links appeared in 推荐系统 dossier without inflating its primary event count
+        rec_file = self.vault / 'project/workstreams/推荐系统.md'
+        rec_text = rec_file.read_text(encoding='utf-8')
+        self.assertIn('跨主线联动节点', rec_text)
+        self.assertIn('来自 `AB 实验平台`（支撑/解锁）', rec_text)
+        self.assertIn('来自 `决策岗小功能`（节点挂接）', rec_text)
+        self.assertIn('event_count: 1', rec_text)
+
+        # Verify custom human narrative above WORKSTREAM_SYNC_START survives re-sync
+        custom_note = rec_text.replace('待补充（说明这条长线持续解决什么业务或系统根因）。', '人工定调：让发现页兼顾精准与长期留存。')
+        rec_file.write_text(custom_note, encoding='utf-8')
+        weekly.sync_workstreams(cfg, 'project/progress.md')
+        self.assertIn('人工定调：让发现页兼顾精准与长期留存。', rec_file.read_text(encoding='utf-8'))
+
+        # Verify portfolio map & Bases file generated
+        pmap = (self.vault / res['portfolio_map']).read_text(encoding='utf-8')
+        self.assertIn('flowchart LR', pmap)
+        self.assertIn('支撑/解锁', pmap)
+        self.assertTrue((self.vault / res['base_index']).exists())
+
+        # Verify digest joins prior baseline + evolutions + tradeoffs + cross-links
+        digest = weekly.build_period_digest(cfg, dt.date(2026, 12, 7), dt.date(2026, 12, 9), 'project/progress.md')
+        ab_ws = next(w for w in digest['workstreams'] if w['workstream'] == 'AB 实验平台')
+        self.assertEqual(ab_ws['prior_state']['occurred_on'], '2026-11-30')
+        self.assertEqual(len(ab_ws['evolutions']), 1)
+        self.assertEqual(len(ab_ws['tradeoffs']), 1)
+        self.assertIn('支撑/解锁 → 推荐系统', ab_ws['related_workstreams'][0])
+        md = weekly.render_digest_markdown(digest)
+        self.assertIn('演进心路', md)
+        self.assertIn('关键取舍', md)
+        self.assertIn('跨主线联动', md)
+
+    def test_sharded_concurrent_recap_promotion_lifecycle_and_annual_digest(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        cfg = {
+            **self.config,
+            'workstream_dir': 'project/进展',
+            'active_workstream_subdir': '进行中',
+            'archived_workstream_subdir': '已收官',
+            'event_shard_dir': 'project/进展/事件分片',
+            'legacy_progress_notes': {'Demo': 'project/进展/legacy.md'},
+        }
+        # 1. Seed a frozen legacy ledger with 1 historical event
+        legacy_ev = {
+            **example_event('legacy-rec-2026-11-10', '2026-11-10'),
+            'project': 'Demo',
+            'workstream': '推荐系统',
+            'stage': '调研完成',
+            'state': '推进中',
+            'result': '完成 2026-11 历史调研基线。',
+        }
+        weekly.record_progress(cfg, 'project/进展/legacy.md', legacy_ev, '2026-11-10')
+        legacy_before = (self.vault / 'project/进展/legacy.md').read_bytes()
+
+        # 2. Stress test 8 parallel workers writing to 4 different shards + same shard + concurrent Daily Note dedup
+        def worker(idx: int):
+            ws = ['推荐系统', 'AB 实验平台', '观测平台', '推荐系统'][idx % 4]
+            ev = {
+                **example_event(f'concurrent-ws{idx % 4}-{idx}', f'2026-12-0{(idx % 5) + 1}'),
+                'project': 'Demo',
+                'workstream': ws,
+                'stage': '正式上线',
+                'state': '推进中',
+                'result': f'并发工作线程 #{idx} 推进 {ws} 关键节点。',
+            }
+            if idx % 2 == 0:
+                ev['milestone'] = f'{ws} 里程碑 #{idx}'
+                ev['horizon'] = 'month'
+            res = weekly.record_progress_sharded(cfg, ev, '2026-12-09')
+            # Also enqueue identical duplicate Daily Note entries from pairs of workers
+            payload = {
+                'title': f'并行总结条目 {idx // 2}',
+                'time': '10:00',
+                'conclusion': f'并行结论 {idx // 2} 已确认。',
+                'problem': '',
+                'solution': f'通过分片锁与原子写落盘条目 {idx // 2}。',
+                'key_points': '验证并发锁与去重。',
+                'links': '',
+                'tags': 'concurrent',
+                'work_items': '',
+                'observations': '',
+                'progress': '',
+                'tracking': '',
+                'track': '短线',
+            }
+            recap.enqueue_entry(cfg, dt.date(2026, 12, 9), payload)
+            flush_res = recap.flush_pending(cfg)
+            self.assertEqual(flush_res['failed'], 0)
+            return res
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(worker, range(8)))
+
+        self.assertEqual(sum(r['added'] for r in results), 8)
+        # Frozen legacy ledger must remain byte-for-byte untouched!
+        self.assertEqual((self.vault / 'project/进展/legacy.md').read_bytes(), legacy_before)
+
+        # Daily Note must have 4 unique entries (8 enqueued -> 4 deduplicated!)
+        dn = (self.vault / recap.daily_path(cfg, dt.date(2026, 12, 9))).read_text(encoding='utf-8')
+        self.assertEqual(len(recap.extract_sections(dn)), 4)
+
+        # Supersedes referencing frozen legacy event works inside shard without touching legacy file!
+        correction = {
+            **example_event('shard-rec-correction', '2026-12-08'),
+            'project': 'Demo',
+            'workstream': '推荐系统',
+            'stage': '方案完成',
+            'state': '推进中',
+            'result': '修正 11-10 历史基线口径。',
+            'supersedes': ['legacy-rec-2026-11-10'],
+        }
+        corr_res = weekly.record_progress_sharded(cfg, correction, '2026-12-09')
+        self.assertEqual(corr_res['added'], 1)
+        self.assertEqual((self.vault / 'project/进展/legacy.md').read_bytes(), legacy_before)
+
+        # 3. Sync workstreams -> active dossiers go to 进行中/ and portfolio map sits at root
+        sync_res = weekly.sync_workstreams(cfg)
+        self.assertTrue((self.vault / 'project/进展/进行中/推荐系统.md').exists())
+        self.assertTrue((self.vault / 'project/进展/进行中/AB 实验平台.md').exists())
+        rec_text = (self.vault / 'project/进展/进行中/推荐系统.md').read_text(encoding='utf-8')
+        self.assertIn('量化成效与指标总表', rec_text)
+        self.assertIn('lifecycle: active', rec_text)
+
+        # 4. Dynamic Short-Line -> Long-Line Promotion (backfills prior Daily Note entries!)
+        for d in (dt.date(2026, 12, 7), dt.date(2026, 12, 8)):
+            p = {
+                'title': '决策岗配置优化迭代',
+                'time': '11:00',
+                'conclusion': f'{d.isoformat()} 完成决策岗一期改造。',
+                'problem': '',
+                'solution': '补充快捷面板与校验规则。',
+                'key_points': '连续两天演进可晋升长线。',
+                'links': '',
+                'tags': '决策岗',
+                'work_items': '',
+                'observations': '',
+                'progress': '',
+                'tracking': '',
+                'track': '短线',
+            }
+            recap.enqueue_entry(cfg, d, p)
+        recap.flush_pending(cfg)
+
+        cands = weekly.detect_promotion_candidates(cfg, days=14, end_date=dt.date(2026, 12, 9))
+        self.assertTrue(any('决策岗' in c['workstream'] for c in cands))
+        promo = weekly.promote_workstream(
+            cfg, '决策岗效率升级', 'Demo',
+            reason='跨多天持续演进，由短线正式晋升为长线主线',
+            north_star='把决策岗高频操作从 5 分钟降到 30 秒内。',
+            backfill_days=14,
+        )
+        self.assertEqual(promo['status'], 'promoted')
+        self.assertTrue((self.vault / 'project/进展/进行中/决策岗效率升级.md').exists())
+
+        # 5. Archive lifecycle transition (进行中 -> 已收官) & Reopen
+        arch = weekly.transition_workstream_lifecycle(cfg, '观测平台', 'completed', reason='年度一期已收官')
+        self.assertEqual(arch['to'], 'project/进展/已收官/观测平台.md')
+        self.assertFalse((self.vault / 'project/进展/进行中/观测平台.md').exists())
+        self.assertTrue((self.vault / 'project/进展/已收官/观测平台.md').exists())
+        pmap = (self.vault / 'project/进展/00_长线项目全景与关联地图.md').read_text(encoding='utf-8')
+        self.assertIn('已收官 / 归档长线', pmap)
+        self.assertIn('进行中长线主线', pmap)
+
+        # 6. Annual digest merges active + archived + shards + legacy seamlessly
+        annual = weekly.build_period_digest(
+            cfg, dt.date(2026, 1, 1), dt.date(2026, 12, 31), period_type='annual'
+        )
+        self.assertEqual(annual['period_type'], 'annual')
+        self.assertGreaterEqual(len(annual['workstreams']), 3)
+        self.assertGreaterEqual(len(annual['period_metrics']), 8)
+        annual_md = weekly.render_digest_markdown(annual)
+        self.assertIn('年度总结汇总材料包', annual_md)
+        self.assertIn('本期核心量化成效速览', annual_md)
+
+        # 7. Vault health check passes with 0 issues
+        health = weekly.verify_vault_health(cfg, days=14)
+        self.assertTrue(health['ok'], msg=f'unexpected health issues: {health["issues"]}')
+
 
 if __name__ == '__main__':
     unittest.main()

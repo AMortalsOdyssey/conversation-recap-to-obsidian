@@ -226,8 +226,8 @@ This writes `Daily Notes.base`, `Weekly Reports.base` and `Monthly Reviews.base`
 ```bash
 python scripts/recap_manager.py inventory-month \
   --month 2026-08 \
-  --tags alpha,结算 --work-item-prefixes PROJ,PLAT --keywords mediaproxy \
-  --project Alpha \
+  --tags app,checkout --work-item-prefixes CORE,PLAT --keywords gateway \
+  --project MyProject \
   --brief --out ~/work/ledger-2026-08-brief.md
 ```
 
